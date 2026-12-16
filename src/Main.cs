@@ -5,7 +5,7 @@ using Il2CppInterop.Runtime.Injection;
 using MelonLoader;
 using UnityEngine;
 
-[assembly: MelonInfo(typeof(ClassicSlimes.ClassicSlimesMod), "Classic Slimes", "1.3.9", "ClassicSlimes")]
+[assembly: MelonInfo(typeof(ClassicSlimes.ClassicSlimesMod), "Classic Slimes", "1.4.0", "ClassicSlimes")]
 [assembly: MelonGame("MonomiPark", "SlimeRancher2")]
 [assembly: MelonAdditionalDependencies("CottonLibrary")]
 
@@ -21,7 +21,7 @@ namespace ClassicSlimes
             Log = LoggerInstance;
             Cfg.Init();
             Visuals.DomeStyle = Cfg.RadDomeStyle.Value;
-            try { Behaviours.Register(); }
+            try { Behaviours.Register(); ClassicIsland.Register(); }
             catch (Exception e) { Log.Error("Register types failed: " + e); }
             try { Library.AddLanguages("localized"); }
             catch (Exception e) { Log.Error("AddLanguages failed: " + e); }
@@ -71,9 +71,12 @@ namespace ClassicSlimes
                 try { GordoSnareBaitPatch.ClearSession(); } catch { }
                 try { Swirl.ClearSession(); } catch { }
                 try { Behaviours.ClearSession(); } catch { }
+                try { ClassicIsland.ClearSession(); } catch { }
             }
             try { Gordos.OnSceneLoaded(sceneName); }
             catch (Exception e) { Log.Error("Gordos.OnSceneLoaded failed: " + e); }
+            try { ClassicIsland.OnSceneLoaded(sceneName); }
+            catch (Exception e) { Log.Error("ClassicIsland.OnSceneLoaded failed: " + e); }
         }
 
         public override void OnSavedGameLoaded()
@@ -92,6 +95,7 @@ namespace ClassicSlimes
             try { PediaArt.RegisterPersistence(); } catch { }
             try { Behaviours.ClearSession(); } catch { }
             try { Behaviours.AttachToLive(); } catch (Exception e) { Log.Error("AttachToLive failed: " + e); }
+            try { ClassicIsland.OnSavedGameLoaded(); } catch (Exception e) { Log.Error("ClassicIsland.OnSavedGameLoaded failed: " + e); }
             if (Diag.Enabled) MelonCoroutines.Start(RuntimeDiag());
         }
 
@@ -102,12 +106,14 @@ namespace ClassicSlimes
             RadHud.Tick();
             try { GordoFacets.Tick(); } catch { }
             try { PediaArt.Tick(); } catch { }
+            try { ClassicIsland.Tick(); } catch (Exception e) { if (Diag.Enabled) Log.Warning("ClassicIsland.Tick: " + e.Message); }
             if (Diag.Enabled) DevCmd.Tick();
         }
 
         public override void PreGameSaving()
         {
             try { GlitchSlime.RevertAllForSave(); } catch (Exception e) { Log.Warning("PreGameSaving: " + e.Message); }
+            try { ClassicIsland.OnPreGameSaving(); } catch (Exception e) { Log.Warning("PreGameSaving island: " + e.Message); }
         }
 
         static IEnumerator RuntimeDiag()

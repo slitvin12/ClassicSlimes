@@ -134,7 +134,7 @@ namespace ClassicSlimes
                     return m;
                 });
             if (f != null) _radLargoFaces[src.name] = f;
-            return f ?? src;
+            return f != null ? f : src;
         }
 
         static SlimeFace _quantumFace;
@@ -291,7 +291,8 @@ namespace ClassicSlimes
             switch (i)
             {
                 case 1:   // SR2-icon-like bubble on HDRP Unlit (transparent, alpha blended)
-                    m = Mat.Clone("RadDome1", "DefaultHDParticleMaterial") ?? Mat.CloneByShader("RadDome1", "HDRP/Unlit");
+                    m = Mat.Clone("RadDome1", "DefaultHDParticleMaterial");
+                    if (m == null) m = Mat.CloneByShader("RadDome1", "HDRP/Unlit");
                     if (m == null) break;
                     m.Tx("_UnlitColorMap", RadBubbleTex);
                     m.Col("_UnlitColor", new Color(1f, 1f, 1f, 1f));
@@ -312,7 +313,8 @@ namespace ClassicSlimes
                     m.Flt("_Metallic", 0f);
                     // SR1 RadAura refracted the world behind it into wavy heat-haze ripples: a tileable noise normal map
                     // (dptNoiseClouds is no normal map: it only shifted the picture), animated by the dome's slow spin
-                    m.Tx("_NormalMap", RadNrm ?? GameTex("dptNoiseClouds"));
+                    var radNrm = RadNrm;
+                    m.Tx("_NormalMap", radNrm != null ? (Texture)radNrm : GameTex("dptNoiseClouds"));
                     m.SetTextureScale("_NormalMap", new Vector2(2f, 2f));
                     m.Flt("_NormalStrength", 0.4f);
                     m.Tx("_Reflection", RadRimTex);
@@ -332,7 +334,8 @@ namespace ClassicSlimes
                     m.Flt("_CullMode", 2f); m.Flt("_CullModeForward", 2f); m.Flt("_TransparentCullMode", 2f);
                     break;
                 case 2:
-                    m = Mat.Clone("RadDome2", "ShadowAura") ?? Mat.CloneByShader("RadDome2", "SR/AMP/Particle/ShadowAuraLight");
+                    m = Mat.Clone("RadDome2", "ShadowAura");
+                    if (m == null) m = Mat.CloneByShader("RadDome2", "SR/AMP/Particle/ShadowAuraLight");
                     if (m == null) break;
                     m.Col("_Color", new Color(0.12f, 0.75f, 0.18f, 1f));
                     m.Flt("_Opacity", 0.35f);
@@ -349,7 +352,8 @@ namespace ClassicSlimes
                     foreach (var p in new[] { "_Color", "_ShieldColor", "_FresnelColor", "_TintColor", "_MainColor", "_EdgeColor" }) m.Col(p, new Color(0.25f, 1f, 0.3f, 1f));
                     break;
                 case 5:
-                    m = Mat.Clone("RadDome5", "DreamBubbleResource") ?? Mat.CloneByShader("RadDome5", "Custom/DreamBubbleResource");
+                    m = Mat.Clone("RadDome5", "DreamBubbleResource");
+                    if (m == null) m = Mat.CloneByShader("RadDome5", "Custom/DreamBubbleResource");
                     if (m == null) break;
                     foreach (var p in new[] { "_Color", "_BubbleColor", "_FresnelColor", "_TintColor", "_MainColor", "_RimColor" }) m.Col(p, new Color(0.25f, 1f, 0.3f, 1f));
                     break;
@@ -426,7 +430,13 @@ namespace ClassicSlimes
         {
             if (radiant && _gordoDomeRad != null) return _gordoDomeRad;
             if (!radiant && _gordoDome != null) return _gordoDome;
-            var src = radiant ? (RadiantDome0() ?? Dome(0)) : Dome(0);
+            Material src;
+            if (radiant)
+            {
+                src = RadiantDome0();
+                if (src == null) src = Dome(0);
+            }
+            else src = Dome(0);
             if (src == null) return null;
             var m = Object.Instantiate(src);
             m.name = radiant ? "ClassicSlimes_RadGordoDomeRadiant" : "ClassicSlimes_RadGordoDome";
@@ -554,7 +564,8 @@ namespace ClassicSlimes
                 var m = Mat.Clone("RadCore", "FX Phospher", "FX GoldGlow");
                 if (m == null) return null;
                 m.Col("_Color", new Color(0.12f, 0.9f, 0.2f, 1f));
-                m.Tx("_MainTexture", GameTex("perlinnoise") ?? Res.Tex("perlinnoise"));
+                var perlin = GameTex("perlinnoise");
+                m.Tx("_MainTexture", perlin != null ? perlin : Res.Tex("perlinnoise"));
                 m.Col("_RedSpeedXYScaleZW", new Color(0f, 0.5f, 1f, 1f));
                 m.Col("_GreenSpeedXYScaleZW", new Color(0f, 0.25f, 1f, 1.5f));
                 m.Col("_BlueSpeedXYScaleZW", new Color(0f, -0.5f, 1f, 1f));
@@ -758,7 +769,7 @@ namespace ClassicSlimes
                     if (coat != null)
                         foreach (var st in app._structures)
                         {
-                            var dm = st?.DefaultMaterials;
+                            var dm = st != null ? st.DefaultMaterials : null;
                             if (dm == null || dm.Length != 1 || dm[0] == null || !dm[0].name.Contains("Mosaic")) continue;
                             st.DefaultMaterials = Gc.Array(new[] { dm[0], coat });
                         }
@@ -842,8 +853,13 @@ namespace ClassicSlimes
 
         public static Material GlintMat => FlareMat;
 
-        static Material _qsStreak;
-        /// <summary>Quicksilver dash streak: crisp camera-facing dual-rail mercury ribbon.</summary>
+        static Material _qsStreak, _qsStreakCore, _qsSpark;
+
+        /// <summary>
+        /// Quicksilver primary slipstream ribbon: HDRP alpha-blended unlit liquid-silver / electric-cyan
+        /// aerodynamic ribbon with feathered edges, longitudinal energy filaments, double-sided rendering,
+        /// and balanced non-clipped HDR tint so it reads sharply in bright midday sun AND glows cleanly at night.
+        /// </summary>
         public static Material QsStreakMat
         {
             get
@@ -851,19 +867,102 @@ namespace ClassicSlimes
                 if (_qsStreak != null) return _qsStreak;
                 var m = Mat.Clone("QsStreak", "DazedStars", "CFX_Particles", "Gold Slime Sparkle");
                 if (m == null) return null;
-                m.Tx("_MainTex", Gfx.Generated("qsstreak_v2", 16, 64, (x, y) =>
+                var tex = Gfx.Generated("qs_slipstream_main_v4", 64, 64, (x, y) =>
                 {
-                    float v = Mathf.Abs((y + 0.5f) / 64f * 2f - 1f);
-                    float core = Mathf.Exp(-v * v * 9f) * 0.95f;
-                    float rail = Mathf.Exp(-Mathf.Pow((v - 0.54f) * 7.5f, 2f)) * 0.78f;
-                    float glow = Mathf.Clamp01(1f - v) * 0.35f;
-                    return new Color(1f, 1f, 1f, Mathf.Clamp01(core + rail + glow));
-                }));
-                m.Col("_Tint", new Color(2.25f, 2.35f, 2.60f, 1f));
-                m.Col("_TintColor", new Color(0.92f, 0.96f, 1.00f, 1f));
-                m.Flt("_DepthFadeDistance", 0.03f);
+                    float u = (x + 0.5f) / 64f;
+                    float v = Mathf.Abs((y + 0.5f) / 64f * 2f - 1f); // 0 = ribbon center, 1 = outer edge
+                    if (v >= 0.96f) return new Color(1f, 1f, 1f, 0f);
+                    float edgeFade = Mathf.Clamp01((0.96f - v) / 0.26f);
+                    edgeFade = edgeFade * edgeFade * (3f - 2f * edgeFade);
+
+                    // Subtle tileable longitudinal slipstream flow waves along U (2*pi periodic)
+                    float tau = Mathf.PI * 2f;
+                    float wave1 = 0.88f + 0.12f * Mathf.Sin(tau * (u * 2f + v * 1.25f));
+                    float wave2 = 0.92f + 0.08f * Mathf.Sin(tau * (u * 5f - v * 2.4f) + 1.1f);
+                    float streak = wave1 * wave2;
+
+                    // Sleek liquid-silver center spine + twin separated electric-cyan slipstream rails + soft ionized sheath
+                    float spine = Mathf.Exp(-v * v * 15.5f) * 0.82f;
+                    float rail = Mathf.Exp(-Mathf.Pow((v - 0.49f) * 9.0f, 2f)) * 0.54f * (0.85f + 0.15f * Mathf.Sin(tau * (u * 3f + 0.4f)));
+                    float sheath = Mathf.Pow(Mathf.Clamp01(1f - v), 1.85f) * 0.34f;
+                    float a = Mathf.Clamp01((spine + rail + sheath) * streak * edgeFade);
+                    return new Color(1f, 1f, 1f, a);
+                }, false);
+                tex.wrapModeU = TextureWrapMode.Repeat;
+                tex.wrapModeV = TextureWrapMode.Clamp;
+                m.Tx("_MainTex", tex);
+                m.Col("_Tint", new Color(1.52f, 1.76f, 2.02f, 1f));
+                m.Col("_TintColor", new Color(0.92f, 0.97f, 1.00f, 1f));
+                m.Flt("_DepthFadeDistance", 0.08f);
+                m.Flt("_DistanceFade", 0f);
+                m.Flt("_InvertDistanceFade", 0f);
+                m.Kw("_DISTANCEFADE_ON", false);
+                m.Kw("_INVERTDISTANCEFADE_ON", false);
+                m.Kw("_DOUBLESIDED_ON", true);
+                m.Flt("_DoubleSidedEnable", 1f);
+                m.Flt("_CullMode", 0f);
+                m.Flt("_CullModeForward", 0f);
+                m.Flt("_TransparentCullMode", 0f);
+                m.Flt("_TransparentSortPriority", 0f);
                 _qsStreak = Keep(m, "QsStreak");
                 return _qsStreak;
+            }
+        }
+
+        /// <summary>
+        /// Quicksilver inner plasma filament: pure HDRP additive core layered inside the primary ribbon.
+        /// Tuned for SR2's doubled-additive particle shader so it glows crisply day &amp; night without clipping to flat white.
+        /// </summary>
+        public static Material QsStreakCoreMat
+        {
+            get
+            {
+                if (_qsStreakCore != null) return _qsStreakCore;
+                var m = Mat.Clone("QsStreakCore", "Gold Slime Sparkle", "DazedStars");
+                if (m == null) return null;
+                var tex = Gfx.Generated("qs_slipstream_core_v4", 32, 64, (x, y) =>
+                {
+                    float u = (x + 0.5f) / 32f;
+                    float v = Mathf.Abs((y + 0.5f) / 64f * 2f - 1f);
+                    if (v >= 0.86f) return new Color(0f, 0f, 0f, 0f);
+                    float edge = Mathf.Clamp01((0.86f - v) / 0.26f);
+                    edge *= edge;
+                    float shimmer = 0.90f + 0.10f * Mathf.Sin(Mathf.PI * 2f * (u * 3f + v * 1.5f));
+                    float core = Mathf.Exp(-v * v * 30f) * 0.94f;
+                    float halo = Mathf.Exp(-v * v * 8.5f) * 0.34f;
+                    float g = Mathf.Clamp01((core + halo) * shimmer * edge);
+                    return new Color(g, g, g, g);
+                }, false);
+                tex.wrapModeU = TextureWrapMode.Repeat;
+                tex.wrapModeV = TextureWrapMode.Clamp;
+                m.Tx("_MainTex", tex);
+                m.Col("_TintColor", new Color(0.46f, 0.62f, 0.78f, 0.86f));
+                m.Col("_Tint", new Color(1.58f, 1.84f, 2.16f, 1f));
+                m.Flt("_InvFade", 0.5f);
+                m.Kw("_DOUBLESIDED_ON", true);
+                m.Flt("_DoubleSidedEnable", 1f);
+                m.Flt("_CullMode", 0f);
+                m.Flt("_CullModeForward", 0f);
+                m.Flt("_TransparentCullMode", 0f);
+                m.Flt("_TransparentSortPriority", 1f);
+                _qsStreakCore = Keep(m, "QsStreakCore");
+                return _qsStreakCore;
+            }
+        }
+
+        /// <summary>Quicksilver high-speed ion spark wake material (fx_star4 on additive HDRP sparkle shader).</summary>
+        public static Material QsSparkMat
+        {
+            get
+            {
+                if (_qsSpark != null) return _qsSpark;
+                var m = Mat.Clone("QsIonSpark", "Gold Slime Sparkle");
+                if (m == null) return null;
+                var starTex = Res.Tex("fx_star4", false, false);
+                m.Tx("_MainTex", starTex != null ? starTex : Gfx.Square);
+                m.Col("_TintColor", new Color(0.56f, 0.72f, 0.88f, 0.88f));
+                _qsSpark = Keep(m, "QsIonSpark");
+                return _qsSpark;
             }
         }
 
@@ -912,7 +1011,8 @@ namespace ClassicSlimes
             try
             {
                 BuildGlitchFaces(app._face);
-                var f = GlitchFace(Cfg.GlitchSR1Face.Value) ?? GlitchFace(false);
+                var f = GlitchFace(Cfg.GlitchSR1Face.Value);
+                if (f == null) f = GlitchFace(false);
                 if (f != null) app._face = f;
             }
             catch (Exception e) { ClassicSlimesMod.Log.Warning("Glitch face: " + e.Message); }

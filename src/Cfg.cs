@@ -24,8 +24,9 @@ namespace ClassicSlimes
         public static MelonPreferences_Entry<float> WildFoodShare, RadRecoveryPerSecond;
         public static MelonPreferences_Entry<int> RadDomeStyle;
         public static MelonPreferences_Entry<bool> RadHaze, GlitchFlees, QuicksilverRuns, MosaicJelly, QuantumJelly, SpawnHomes, MarketBoard;
-        public static MelonPreferences_Entry<bool> ClassicGordos;
+        public static MelonPreferences_Entry<bool> ClassicGordos, ClassicIsland;
         public static MelonPreferences_Entry<int> GordoFood;
+        public static MelonPreferences_Entry<float> IslandRadiantChance;
 
         public static void Init()
         {
@@ -76,6 +77,8 @@ namespace ClassicSlimes
             QuantumJelly = Cat.CreateEntry("QuantumJelly", true, "Quantum slimes are see-through golden jelly with the SR1 spiral inside (off: opaque body with a painted spiral)");
             ClassicGordos = Cat.CreateEntry("ClassicGordos", true, "SR1 gordos of the classic slimes: a Rad, a Quantum and a Mosaic gordo at fixed spots of their zones (eaten count and burst are saved like a vanilla gordo)");
             GordoFood = Cat.CreateEntry("GordoFoodCount", 50, "Foods a classic gordo eats before it bursts (SR1 value: 50)");
+            ClassicIsland = Cat.CreateEntry("ClassicIsland", true, "Classic Island sanctuary offshore of the Conservatory with a two-way Ancient Portal, all 5 classic slimes, SR1 food groves and Quicksilver speed gates");
+            IslandRadiantChance = Cat.CreateEntry("IslandRadiantChance", 0.006f, "Chance (0..0.25) for each eligible wild slime on Classic Island to spawn as Radiant (default 0.006 = 0.6%, hard cap 1 Radiant per island)");
         }
     }
 }

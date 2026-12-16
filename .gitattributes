@@ -1,0 +1,16 @@
+# Keep embedded data byte-for-byte reproducible across Git installations.
+*.cs text eol=lf
+*.csproj text eol=lf
+*.md text eol=lf
+/src/Assets/localized.csv text eol=crlf
+/src/Assets/classic_island_manifest.json text eol=lf
+*.csm binary
+*.png binary
+*.wav binary
+*.webp binary
+*.mp4 binary
+*.woff2 binary
+*.html text eol=lf
+*.js text eol=lf
+*.css text eol=lf
+*.vtt text eol=lf

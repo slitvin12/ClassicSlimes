@@ -96,7 +96,13 @@ namespace ClassicSlimes
             return _cache.TryGetValue(name, out var r) && r != null ? r : null;
         }
 
-        static bool Healthy(Shader sh) => sh != null && sh.isSupported && !sh.name.StartsWith("Hidden/InternalError");
+        internal static bool Healthy(Shader sh)
+        {
+            if (sh == null || !sh.isSupported) return false;
+            string sn = sh.name ?? "";
+            return sn.IndexOf("Error", StringComparison.OrdinalIgnoreCase) < 0
+                && !sn.StartsWith("Hidden/", StringComparison.OrdinalIgnoreCase);
+        }
 
         static void Index()
         {
@@ -300,6 +306,50 @@ namespace ClassicSlimes
         static readonly Dictionary<string, GameObject> _kept = new();
         static GameObject _keepRoot;
 
+        public static bool HealthyMaterial(Material m) => m != null && Mat.Healthy(m.shader);
+
+        /// <summary>
+        /// Disables any child Renderer / ParticleSystem carrying a missing, stripped, or error shader
+        /// (e.g. Hidden/InternalErrorShader, Hidden/HDRP/FallbackError) so dormant SR2 FX never flash neon-magenta quads.
+        /// </summary>
+        public static void Sanitize(GameObject root)
+        {
+            if (root == null) return;
+            try
+            {
+                foreach (var r in root.GetComponentsInChildren<Renderer>(true))
+                {
+                    if (r == null) continue;
+                    bool broken = false;
+                    var mats = r.sharedMaterials;
+                    if (mats == null || mats.Length == 0)
+                    {
+                        broken = true;
+                    }
+                    else
+                    {
+                        for (int i = 0; i < mats.Length; i++)
+                        {
+                            if (!HealthyMaterial(mats[i])) { broken = true; break; }
+                        }
+                    }
+
+                    var psr = r.TryCast<ParticleSystemRenderer>();
+                    if (psr != null && psr.trailMaterial != null && !HealthyMaterial(psr.trailMaterial))
+                        psr.trailMaterial = null;
+
+                    if (broken)
+                    {
+                        r.enabled = false;
+                        var ps = r.GetComponent<ParticleSystem>();
+                        if (ps != null)
+                            ps.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear);
+                    }
+                }
+            }
+            catch { }
+        }
+
         /// <summary>A private, inactive copy of an FX prefab that survives the unloading of the bundle it came from.</summary>
         public static GameObject Kept(string name)
         {
@@ -315,6 +365,7 @@ namespace ClassicSlimes
             }
             k = Object.Instantiate(src, _keepRoot.transform);
             k.name = name;
+            Sanitize(k);
             _kept[name] = k;
             return k;
         }
@@ -340,7 +391,11 @@ namespace ClassicSlimes
             try
             {
                 var go = FXHelpers.SpawnAndPlayFX(p, pos, Quaternion.identity);
-                if (go != null && Math.Abs(scale - 1f) > 0.01f) go.transform.localScale = Vector3.one * scale;
+                if (go != null)
+                {
+                    Sanitize(go);
+                    if (Math.Abs(scale - 1f) > 0.01f) go.transform.localScale = Vector3.one * scale;
+                }
                 return go;
             }
             catch (Exception e) { ClassicSlimesMod.Log.Warning($"FX {name}: {e.Message}"); return null; }
@@ -353,7 +408,11 @@ namespace ClassicSlimes
             try
             {
                 var go = FXHelpers.SpawnAndPlayFX(p, parent);
-                if (go != null) go.transform.localPosition = localPos;
+                if (go != null)
+                {
+                    Sanitize(go);
+                    go.transform.localPosition = localPos;
+                }
                 return go;
             }
             catch (Exception e) { ClassicSlimesMod.Log.Warning($"FX {name}: {e.Message}"); return null; }

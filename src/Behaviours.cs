@@ -57,6 +57,55 @@ namespace ClassicSlimes
                 if (e != null) try { OnSlimeAwake(e); } catch { }
         }
 
+        internal static void RefreshSquashWobble(GameObject go, bool clearAndRescan = false)
+        {
+            if (go == null) return;
+            try
+            {
+                foreach (var sw in go.GetComponentsInChildren<SquashWobbleViaShader>(true))
+                {
+                    if (sw == null) continue;
+                    bool needConfirm = clearAndRescan;
+                    var list = sw.renderers;
+                    if (list != null)
+                    {
+                        if (clearAndRescan)
+                        {
+                            list.Clear();
+                        }
+                        else
+                        {
+                            for (int i = list.Count - 1; i >= 0; i--)
+                            {
+                                var r = list[i];
+                                if (ReferenceEquals(r, null) || r.WasCollected || r == null)
+                                {
+                                    list.RemoveAt(i);
+                                    needConfirm = true;
+                                }
+                            }
+                            if (list.Count == 0) needConfirm = true;
+                        }
+                    }
+                    else
+                    {
+                        needConfirm = true;
+                    }
+                    if (needConfirm) sw.ConfirmRenderers();
+                    list = sw.renderers;
+                    if (list != null)
+                    {
+                        for (int i = list.Count - 1; i >= 0; i--)
+                        {
+                            var r = list[i];
+                            if (ReferenceEquals(r, null) || r.WasCollected || r == null) list.RemoveAt(i);
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
         internal static void ClearSession()
         {
             RadSlime.ClearSession();
@@ -148,10 +197,16 @@ namespace ClassicSlimes
             bool loopPlay = false;
             try { loopPlay = hasLoop && sp._loop.IsPlaying; } catch { }
             int auraClips = 0, geigerClips = 0;
-            try { auraClips = Snd.RadAura?.AudioClips?.Count ?? 0; } catch { }
-            try { geigerClips = Snd.RadGeiger?.AudioClips?.Count ?? 0; } catch { }
+            try { var ra = Snd.RadAura; if (ra != null && ra.AudioClips != null) auraClips = ra.AudioClips.Count; } catch { }
+            try { var rg = Snd.RadGeiger; if (rg != null && rg.AudioClips != null) geigerClips = rg.AudioClips.Count; } catch { }
             float curRad = -1f;
-            try { curRad = SceneContext.Instance?.PlayerState?.GetCurrRad() ?? -1f; } catch { }
+            try
+            {
+                var sc = SceneContext.Instance;
+                var ps = sc != null ? sc.PlayerState : null;
+                if (ps != null) curRad = ps.GetCurrRad();
+            }
+            catch { }
             float expAgo = Time.time - RadHud.LastExposure;
             return $"radAll={All.Count} speaker={(sp != null ? sp.name : "none")} loop={hasLoop}/{loopPlay} auraClips={auraClips} geiger={RadHud.HasGeigerSource}/{RadHud.IsGeigerPlaying} geigerClips={geigerClips} expAgo={expAgo:0.00}s curRad={curRad:0.0}";
         }
@@ -382,7 +437,8 @@ namespace ClassicSlimes
             if (p != null && p.Pointer != _absorberPlayerPtr)
             {
                 _absorberPlayerPtr = p.Pointer;
-                _absorber = p.GetComponent<PlayerRadAbsorber>() ?? p.GetComponentInChildren<PlayerRadAbsorber>();
+                _absorber = p.GetComponent<PlayerRadAbsorber>();
+                if (_absorber == null) _absorber = p.GetComponentInChildren<PlayerRadAbsorber>();
             }
             RadHud.LastExposure = Time.time;
             if (_absorber != null) _absorber.Absorb(gameObject, Cfg.RadPerSecond.Value * dt);
@@ -488,8 +544,10 @@ namespace ClassicSlimes
             if (Time.time >= _nextGhost)
             {
                 _nextGhost = Time.time + GhostDelay();
-                // a ghost is another place the slime could be: while it is solid (not hungry) never beyond a corral wall
+                // a ghost is another place the slime could be: while it is solid (not hungry) never beyond a corral wall,
+                // and never submerged under water or Classic Island's Y=-7 Slime Sea
                 if (_ghosts.Count < MaxGhosts && U.Grounded(transform, s) && U.GroundPoint(transform.position, 2f * s, 10f, out var p)
+                    && !QuicksilverGlideHelpers.IsUnderwater(p, 2.4f, 1.75f)
                     && (Phasing || !CrossesWall(transform.position, p + Vector3.up * (0.5f * s), s)))
                     SpawnGhost(p);
             }
@@ -700,7 +758,8 @@ namespace ClassicSlimes
             if (h < 0.2f) return;
             // below the bone root, so the spiral follows the jelly (squash / stretch, lean) and the body animations
             var st = _spiral.transform;
-            var parent = JellyRig.VisRoot(transform, _spiralBody) ?? transform;
+            var visRoot = JellyRig.VisRoot(transform, _spiralBody);
+            var parent = visRoot != null ? visRoot : transform;
             if (st.parent != parent) st.SetParent(parent, false);
             st.position = transform.TransformPoint(b.center + SpiralOfs * h);
             _spiralRot = Quaternion.Inverse(parent.rotation) * transform.rotation;
@@ -912,9 +971,29 @@ namespace ClassicSlimes
 
         void TeleportTo(QuantumGhost g)
         {
+            if (g == null) return;
             float s = Mathf.Max(0.3f, transform.lossyScale.x);
+            var gPos = g.transform.position;
+            float slopeLift = 0.05f;
+            if (Physics.Raycast(gPos + Vector3.up * (1.4f * s), Vector3.down, out var gh, 3.2f * s, U.GroundMask, QueryTriggerInteraction.Ignore))
+            {
+                if (QuicksilverGlideHelpers.IsUnderwater(gh.point, 2.4f, 1.65f))
+                {
+                    _ghosts.Remove(g);
+                    g.Pop(true);
+                    return;
+                }
+                gPos = gh.point;
+                slopeLift = 0.06f + Mathf.Clamp((1f - gh.normal.y) * 0.28f * s, 0f, 0.20f * s);
+            }
+            else if (QuicksilverGlideHelpers.IsUnderwater(gPos, 2.4f, 1.65f))
+            {
+                _ghosts.Remove(g);
+                g.Pop(true);
+                return;
+            }
             var from = transform.position + Vector3.up * (0.5f * s);
-            var to = g.transform.position + Vector3.up * (0.5f * s + 0.05f);
+            var to = gPos + Vector3.up * (0.5f * s + slopeLift);
             Fx.Play("FX Despawn", from);
             Snd.Play(Snd.QuantumWarp, from);
             if (_rb != null) { _rb.position = to; if (!_rb.isKinematic) _rb.linearVelocity = Vector3.zero; }
@@ -934,7 +1013,10 @@ namespace ClassicSlimes
             if (_ghosts.Count == 0)
             {
                 var cam = Camera.main;
-                SpawnGhost(transform.position + (cam != null ? cam.transform.right : Vector3.right) * 1.6f);
+                var gp = transform.position + (cam != null ? cam.transform.right : Vector3.right) * 1.6f;
+                if (Physics.Raycast(gp + Vector3.up * 2.0f, Vector3.down, out var gh, 5.0f, U.GroundMask, QueryTriggerInteraction.Ignore))
+                    gp = gh.point;
+                SpawnGhost(gp);
             }
             if (_ghosts.Count > 0) TeleportTo(_ghosts[U.Rng.Next(_ghosts.Count)]);
         }
@@ -970,6 +1052,14 @@ namespace ClassicSlimes
             _life = U.Rand(40f, 70f);
             _phase = U.Rand(0f, 10f);
             _scale = transform.localScale;
+            // Snap cleanly onto sloped SR2 or Classic Island custom MeshCollider terrain (world Y = -6..+54)
+            if (Physics.Raycast(transform.position + Vector3.up * 1.8f, Vector3.down, out var gh, 4.5f, U.GroundMask, QueryTriggerInteraction.Ignore)
+                && gh.normal.y >= 0.55f)
+            {
+                var p = transform.position;
+                p.y = gh.point.y;
+                transform.position = p;
+            }
             Fx.Play("FX Slime Spawn", transform.position + Vector3.up * 0.5f, 0.7f);
         }
 
@@ -985,7 +1075,13 @@ namespace ClassicSlimes
             }
             var p = transform.position + _vel * dt;
             bool moved = true;
-            if (Physics.Raycast(p + Vector3.up * 1.2f, Vector3.down, out var hit, 2.5f, U.GroundMask, QueryTriggerInteraction.Ignore)) p.y = hit.point.y;
+            if (Physics.Raycast(p + Vector3.up * 1.4f, Vector3.down, out var hit, 3.0f, U.GroundMask, QueryTriggerInteraction.Ignore)
+                && hit.normal.y >= 0.58f
+                && Mathf.Abs(hit.point.y - transform.position.y) <= 0.90f
+                && !QuicksilverGlideHelpers.IsUnderwater(hit.point, 2.4f, 1.65f))
+            {
+                p.y = hit.point.y;
+            }
             else { _vel = -_vel; p = transform.position; moved = false; }
             // the ghost of a solid (not hungry) slime turns back at a corral wall instead of drifting through it
             if (moved && Time.time >= _nextWallProbe && !Owner.Phasing)
@@ -1171,6 +1267,15 @@ namespace ClassicSlimes
                 float a = U.Rand(0f, Mathf.PI * 2f), r = U.Rand(1.5f, Mathf.Max(2f, radius));
                 var p = transform.position + new Vector3(Mathf.Cos(a) * r, U.Rand(2.5f, 4.5f), Mathf.Sin(a) * r);
                 if (Physics.Linecast(transform.position + Vector3.up, p, U.GroundMask, QueryTriggerInteraction.Ignore)) continue;
+                if (Physics.Raycast(p, Vector3.down, out var gh, 16f, U.GroundMask, QueryTriggerInteraction.Ignore))
+                {
+                    if (QuicksilverGlideHelpers.IsIslandSea(gh.point, 1.25f)) continue;
+                    if (p.y < gh.point.y + 1.1f) p.y = gh.point.y + U.Rand(1.6f, 2.8f);
+                }
+                else if (ClassicIsland.Built && ClassicIsland.IsOnIsland(transform.position))
+                {
+                    continue;
+                }
                 var g = Visuals.MakeGlint(this, p);
                 if (g != null) { _glints.Add(g); Snd.PlayThrottled(Snd.GlintSpawn, p, "glintSpawn", 4.5f); }
                 return;
@@ -1187,7 +1292,8 @@ namespace ClassicSlimes
                 var rb = c != null ? c.attachedRigidbody : null;
                 if (rb == null || rb.isKinematic || rb.gameObject == gameObject || !seen.Add(rb.Pointer)) continue;
                 var eat = rb.GetComponent<SlimeEat>();
-                if (eat == null || eat.SlimeDefinition == null || eat.SlimeDefinition.name.IndexOf("tarr", StringComparison.OrdinalIgnoreCase) >= 0 || rb.GetComponent<MosaicSlime>() != null) continue;
+                if (eat == null || eat.SlimeDefinition == null || eat.SlimeDefinition.name.IndexOf("tarr", StringComparison.OrdinalIgnoreCase) >= 0
+                    || rb.GetComponent<MosaicSlime>() != null || rb.GetComponent<QuicksilverSlime>() != null) continue;
                 var sj = rb.GetComponent<SafeJointReference>();
                 if ((sj != null && sj.Joint != null) || rb.GetComponent<Joint>() != null) continue;
                 var v = rb.GetComponent<Vacuumable>();
@@ -1290,15 +1396,17 @@ namespace ClassicSlimes
         void Start()
         {
             _phase = U.Rand(0f, 6f);
-            var td = SceneContext.Instance.TimeDirector;
-            _stateEnd = td.HoursFromNow(1f * U.Rand(0.8f, 1.2f));      // SR1: suspended for ~1 game hour
+            var sc = SceneContext.Instance;
+            var td = sc != null ? sc.TimeDirector : null;
+            _stateEnd = td != null ? td.HoursFromNow(1f * U.Rand(0.8f, 1.2f)) : 0d;      // SR1: suspended for ~1 game hour
             _core = transform.childCount > 0 ? transform.GetChild(0).gameObject : null;
         }
 
         void Update()
         {
             if (Owner == null || !Owner.isActiveAndEnabled) { Destroy(gameObject); return; }
-            var td = SceneContext.Instance != null ? SceneContext.Instance.TimeDirector : null;
+            var sc = SceneContext.Instance;
+            var td = sc != null ? sc.TimeDirector : null;
             if (td == null) return;
             float t = Time.time + _phase;
             float spinSpeed = _state == State.Suspended ? 40f : 160f;
@@ -1320,8 +1428,16 @@ namespace ClassicSlimes
                 case State.Free:
                     var drift = new Vector3(Mathf.Sin(t * 0.7f), -1.2f, Mathf.Cos(t * 0.6f)) * (0.55f * Time.deltaTime);
                     var next = transform.position + drift;
-                    if (Physics.Linecast(transform.position, next + Vector3.down * 0.2f, U.GroundMask, QueryTriggerInteraction.Ignore) || td.HasReached(_stateEnd))
-                    { Burst(); return; }
+                    if (QuicksilverGlideHelpers.IsIslandSea(next, 0.20f)
+                        || Physics.Linecast(transform.position, next + Vector3.down * 0.22f, QuicksilverGlideHelpers.WaterMask, QueryTriggerInteraction.Collide))
+                    { Fizzle(); return; }
+                    if (Physics.Linecast(transform.position, next + Vector3.down * 0.22f, out var hit, U.GroundMask, QueryTriggerInteraction.Ignore))
+                    {
+                        transform.position = hit.point + hit.normal * 0.12f;
+                        Burst();
+                        return;
+                    }
+                    if (td.HasReached(_stateEnd)) { Burst(); return; }
                     transform.position = next;
                     break;
             }
@@ -1371,42 +1487,40 @@ namespace ClassicSlimes
 
         class Swap { public Renderer R; public int I; public Material Orig, Applied; }
 
-        static readonly Color StreakHead = new(0.84f, 0.96f, 1.00f, 0.92f), StreakTail = new(0.25f, 0.48f, 0.80f, 0f);
-        static readonly Color StreakCoreHead = new(1.00f, 1.00f, 1.00f, 0.98f), StreakCoreTail = new(0.65f, 0.92f, 1.00f, 0f);
-        static readonly Color ChargedHead = new(0.40f, 0.92f, 1.00f, 0.96f), ChargedTail = new(0.08f, 0.25f, 0.95f, 0f);
-        static readonly Color ChargedCoreHead = new(1.00f, 1.00f, 1.00f, 1.00f), ChargedCoreTail = new(0.45f, 0.95f, 1.00f, 0f);
-        static readonly Color RadStreakHead = new(1.00f, 0.78f, 0.94f, 0.92f), RadStreakTail = new(0.35f, 0.85f, 1.00f, 0f);
-        static readonly Color RadCoreHead = new(1.00f, 0.96f, 0.98f, 0.98f), RadCoreTail = new(0.95f, 0.65f, 1.00f, 0f);
-        static readonly Color RadChargedHead = new(1.00f, 0.92f, 0.35f, 0.96f), RadChargedTail = new(0.55f, 0.18f, 0.95f, 0f);
-        static readonly Color RadChargedCoreHead = new(1.00f, 0.98f, 0.82f, 1.00f), RadChargedCoreTail = new(1.00f, 0.60f, 0.95f, 0f);
-
         SlimeAppearanceApplicator _app;
         Rigidbody _rb;
         Vacuumable _vac;
+        SphereCollider _sphereCol;
+        PhysicsMaterial _origPhysMat;
+        RigidbodyInterpolation _origInterp;
         SECTR_PointSource _loop;
         ParticleSystem _crackle, _shine;
-        TrailRenderer _streak, _streakCore;
+        readonly QuicksilverPostureRig _posture = new();
+        readonly QuicksilverTrailRig _trail = new();
         readonly List<Swap> _swaps = new();
-        float _chargedUntil, _nextDash, _nextZap, _nextSpark, _nextCrackle, _nextStatic, _nextShine, _zigAt = -1f;
-        bool _wasCharged, _chargedLook, _streakOn, _lastRadiant, _rotLocked;
-        Vector3 _zigDir, _upDir = Vector3.up;
+        float _chargedUntil, _surgeUntil, _trackExciteUntil, _nextDash, _nextZap, _nextSpark, _nextCrackle, _nextStatic, _nextShine, _zigAt = -1f;
+        bool _wasCharged, _chargedLook, _lastRadiant, _rotLocked, _physMatApplied, _interpApplied, _onTrack, _groundedActive;
+        Vector3 _zigDir, _upDir = Vector3.up, _smoothedNormal = Vector3.up;
 
         bool IsRadiant => _app != null && RadiantLooks.IsRadiantAppearance(_app.Appearance);
 
-        // ground runner (SR1 quicksilver never hops: it races around like a car on a track)
+        // ground runner (SR1 quicksilver never hops: it glides smoothly along hills, banked curves, and the Classic Island circuit)
         /// <summary>SR2 hopping subbehaviours (random move, food leaps) of the quicksilver slimes -> their runner.</summary>
         public static readonly Dictionary<IntPtr, QuicksilverSlime> NoHop = new();
         readonly List<IntPtr> _noHopKeys = new();
-        float _yaw, _turnRate, _nextTurn, _pauseUntil, _nextPause, _goalUntil, _boostUntil;
-        Vector3 _home, _goal;
-        bool _homeSet;
+        float _yaw, _yawVel, _smoothedYawRate, _prevHorizSpeed, _smoothedAccel;
+        float _wanderCurv, _wanderTargetCurv, _nextTurn, _pauseUntil, _nextPause, _goalUntil, _boostUntil;
+        float _paceFactor = 1f, _laneBase, _lanePhase, _lastTrackLatErr, _lastClearance;
+        Vector3 _home, _goal, _stuckPos;
+        float _stuckCheckAt;
+        bool _homeSet, _stuckPosSet;
         // chased: it outruns the rancher, jinks out of the vacuum cone and resists the vacuum until it tires out
         // (it has to be kept in the cone for a while), skirting boulders/cliffs and hugging hills without launching
         float _stamina = 1f, _staminaHoldUntil, _tiredUntil, _jinkSide = 1f, _nextJink, _climbUntil, _nextClimbRoll, _fleeUntil, _fledAt = -100f;
         float _avoidUntil, _avoidLockUntil, _avoidSide = 1f;
         Vector3 _climbTop, _climbDir, _avoidDir;
         bool _noForces, _wasTired;
-        public static float RunSpeed = 9.5f, ChargedSpeed = 13.5f, FleeSpeed = 16.5f, MaxSpeed = 26f, Grip = 38f, FleeGrip = 68f, TetherRadius = 40f;
+        public static float RunSpeed = 9.5f, ChargedSpeed = 13.5f, FleeSpeed = 16.5f, MaxSpeed = 26f, Grip = 42f, FleeGrip = 72f, TetherRadius = 40f;
         public static float FleeRadius = 14f, ResistTime = 0.85f, TiredTime = 4.2f, ClimbHeight = 1.8f, ClimbSpeed = 6.5f;
         /// <summary>Dev: pretend the vacpack is sucking along the camera's view until then.</summary>
         public static float DevAimUntil;
@@ -1436,16 +1550,18 @@ namespace ClassicSlimes
             _seated = on;
             if (on)
             {
-                _fleeUntil = 0f; _climbUntil = 0f; _boostUntil = 0f; _avoidUntil = 0f; _avoidLockUntil = 0f; _zigAt = -1f;
+                _fleeUntil = 0f; _climbUntil = 0f; _boostUntil = 0f; _surgeUntil = 0f; _avoidUntil = 0f; _avoidLockUntil = 0f; _zigAt = -1f;
                 SetNoForces(false);
                 SetRunnerConstraints(false);
+                _posture.Restore();
+                _trail.ClearImmediate();
                 if (_rb != null && !_rb.isKinematic) _rb.linearVelocity = Vector3.zero;
             }
         }
         public void EnterSeatGrace(float sec = 0.2f)
         {
             _seatGraceUntil = Time.time + sec;
-            _fleeUntil = 0f; _climbUntil = 0f; _boostUntil = 0f; _avoidUntil = 0f; _avoidLockUntil = 0f; _zigAt = -1f;
+            _fleeUntil = 0f; _climbUntil = 0f; _boostUntil = 0f; _surgeUntil = 0f; _avoidUntil = 0f; _avoidLockUntil = 0f; _zigAt = -1f;
             SetNoForces(false);
         }
 
@@ -1459,23 +1575,62 @@ namespace ClassicSlimes
                     _rb.constraints = RigidbodyConstraints.FreezeRotationX | RigidbodyConstraints.FreezeRotationZ;
                     _rotLocked = true;
                 }
+                if (!_interpApplied && !_rb.isKinematic)
+                {
+                    _origInterp = _rb.interpolation;
+                    _rb.interpolation = RigidbodyInterpolation.Interpolate;
+                    _interpApplied = true;
+                }
+                if (!_physMatApplied && _sphereCol != null && QuicksilverGlideHelpers.GlidePhysMat != null)
+                {
+                    _origPhysMat = _sphereCol.sharedMaterial;
+                    _sphereCol.sharedMaterial = QuicksilverGlideHelpers.GlidePhysMat;
+                    _physMatApplied = true;
+                }
                 if (!_rb.isKinematic) _rb.angularVelocity = Vector3.zero;
             }
-            else if (_rotLocked)
+            else
             {
-                _rb.constraints = RigidbodyConstraints.None;
-                _rotLocked = false;
+                if (_rotLocked)
+                {
+                    _rb.constraints = RigidbodyConstraints.None;
+                    _rotLocked = false;
+                }
+                if (_interpApplied)
+                {
+                    try { _rb.interpolation = _origInterp; } catch { }
+                    _interpApplied = false;
+                }
+                if (_physMatApplied)
+                {
+                    try { if (_sphereCol != null) _sphereCol.sharedMaterial = _origPhysMat; } catch { }
+                    _physMatApplied = false;
+                }
             }
         }
 
         public bool Charged => Time.time < _chargedUntil;
         public bool Tired => Time.time < _tiredUntil;
+        public bool Surging => Time.time < _surgeUntil || Time.time < _trackExciteUntil;
+
+        void OnEnable()
+        {
+            _posture.OnEnable();
+            _trail.ClearImmediate();
+            _stuckPosSet = false;
+            _upDir = Vector3.up;
+            _smoothedNormal = Vector3.up;
+            _smoothedYawRate = 0f;
+            _smoothedAccel = 0f;
+        }
 
         void Start()
         {
             _app = GetComponent<SlimeAppearanceApplicator>();
             _rb = GetComponent<Rigidbody>();
             _vac = GetComponent<Vacuumable>();
+            foreach (var c in GetComponents<SphereCollider>())
+                if (c != null && !c.isTrigger) { _sphereCol = c; break; }
             try
             {
                 var rbs = GetComponentInChildren<Il2CppMonomiPark.SlimeRancher.Slime.SquashWobble.RubberBoneEffectShader>(true);
@@ -1484,24 +1639,26 @@ namespace ClassicSlimes
             catch { }
             _loop = Snd.Loop(gameObject, Snd.QsAura);
             float now = Time.time;
-            _nextDash = now + U.Rand(1f, 4f);
+            _nextDash = now + U.Rand(1.4f, 4.2f);
             _nextStatic = now + U.Rand(2f, 6f);
             _nextShine = now + U.Rand(0.5f, 2.5f);
+            _paceFactor = U.Rand(0.92f, 1.09f);
+            _laneBase = U.Rand(-0.16f, 0.16f);
+            _lanePhase = U.Rand(0f, Mathf.PI * 2f);
             _lastRadiant = IsRadiant;
-            // static crackle: small stars around the body (electric-blue or rose-gold on Radiant)
-            _crackle = Gfx.Sparkles("QsCrackle", transform, new Vector3(0f, 0.5f, 0f), Visuals.StarMat,
+
+            // static crackle: small stars around the body (origin = body center, so y ~= 0 wraps the chrome core)
+            _crackle = Gfx.Sparkles("QsCrackle", transform, new Vector3(0f, 0.04f, 0f), Visuals.StarMat,
                 _lastRadiant ? new Color(1.00f, 0.90f, 0.65f, 1f) : new Color(0.8f, 0.96f, 1f, 1f),
                 _lastRadiant ? new Color(1.00f, 0.42f, 0.85f, 1f) : new Color(0.3f, 0.68f, 1f, 1f),
                 0f, 0.2f, 0.1f, 0.26f, 0.55f, 24, 0.5f);
-            // chrome shine: a white star glint on the upper body now and then
-            _shine = Gfx.Sparkles("QsShine", transform, new Vector3(0f, 0.78f, 0.12f), Visuals.StarMat,
+            // chrome shine: a white star glint on the glossy upper dome now and then
+            _shine = Gfx.Sparkles("QsShine", transform, new Vector3(0f, 0.34f, 0.12f), Visuals.StarMat,
                 Color.white, new Color(0.86f, 0.93f, 1f, 1f), 0f, 0.42f, 0.22f, 0.36f, 0.26f, 3);
-            _streak = Gfx.Ribbon("QsStreak", transform, new Vector3(0f, 0.50f, -0.18f), Visuals.QsStreakMat, 0.48f, 0.84f, 0.14f,
-                _lastRadiant ? RadStreakHead : StreakHead, _lastRadiant ? RadStreakTail : StreakTail);
-            if (_streak != null) { _streak.textureMode = LineTextureMode.Stretch; _streak.minVertexDistance = 0.05f; _streak.emitting = false; }
-            _streakCore = Gfx.Ribbon("QsStreakCore", transform, new Vector3(0f, 0.50f, -0.16f), Visuals.QsStreakMat, 0.34f, 0.36f, 0.04f,
-                _lastRadiant ? RadCoreHead : StreakCoreHead, _lastRadiant ? RadCoreTail : StreakCoreTail);
-            if (_streakCore != null) { _streakCore.textureMode = LineTextureMode.Stretch; _streakCore.minVertexDistance = 0.05f; _streakCore.emitting = false; }
+
+            _posture.Init(transform);
+            _trail.Init(transform, _lastRadiant);
+
             _yaw = YawOf(transform.forward);
             _nextPause = now + U.Rand(5f, 10f);
             if (Cfg.QuicksilverRuns.Value)
@@ -1514,6 +1671,7 @@ namespace ClassicSlimes
         void OnDestroy()
         {
             foreach (var k in _noHopKeys) NoHop.Remove(k);
+            _posture.Restore();
         }
 
         static float YawOf(Vector3 v) => Mathf.Atan2(v.x, v.z) * Mathf.Rad2Deg;
@@ -1523,65 +1681,17 @@ namespace ClassicSlimes
 
         enum Ahead { Clear, Wall, Drop }
 
-        static int _waterMask = -1;
-        static int WaterMask
-        {
-            get
-            {
-                if (_waterMask < 0) { int w = LayerMask.NameToLayer("Water"); _waterMask = 1 << (w >= 0 ? w : 4); }
-                return _waterMask;
-            }
-        }
+        static int WaterMask => QuicksilverGlideHelpers.WaterMask;
 
-        static readonly float[] FleeAngles = { 25f, 45f, 68f, 92f, 120f, 150f };
-        static readonly float[] RoamAngles = { 35f, 65f, 100f, 140f, 175f };
+        static readonly float[] FleeAngles = { 26f, 48f, 74f, 104f, 134f, 162f };
+        static readonly float[] RoamAngles = { 34f, 62f, 94f, 128f, 164f };
 
-        /// <summary>
-        /// 2-step terrain-following probe: follows walkable hills up to ~39 deg without dipping under terrain,
-        /// treats steep rock faces/boulders (>42 deg or sharp step-ups) as Wall, and cliffs/deep water as Drop.
-        /// </summary>
         static Ahead Look(Vector3 pos, float baseY, Vector3 dir, float s, float speed, float maxDrop, out RaycastHit wall)
         {
-            wall = default;
-            float look = Mathf.Clamp((0.95f + speed * 0.11f) * s, 1.3f * s, 3.6f * s);
-            float stepLen = 0.5f * look;
-            float curY = baseY;
-            var prevXZ = new Vector3(pos.x, 0f, pos.z);
-            for (int step = 1; step <= 2; step++)
-            {
-                var nextXZ = new Vector3(pos.x, 0f, pos.z) + dir * (stepLen * step);
-                var chestFrom = new Vector3(prevXZ.x, curY + 0.46f * s, prevXZ.z);
-                if (Physics.SphereCast(chestFrom, 0.24f * s, dir, out var hit, stepLen, U.GroundMask, QueryTriggerInteraction.Ignore))
-                {
-                    if (hit.normal.y < 0.74f) { wall = hit; return Ahead.Wall; }
-                }
-                float maxRise = stepLen * 0.82f + 0.35f * s;
-                var pTop = new Vector3(nextXZ.x, curY + maxRise + 0.45f * s, nextXZ.z);
-                var toTop = pTop - chestFrom;
-                float toTopLen = toTop.magnitude;
-                if (toTopLen > 1e-3f && Physics.Raycast(chestFrom, toTop / toTopLen, out var ceilHit, toTopLen, U.GroundMask, QueryTriggerInteraction.Ignore))
-                {
-                    if (ceilHit.normal.y >= -0.2f && ceilHit.normal.y < 0.74f) { wall = ceilHit; return Ahead.Wall; }
-                    if (ceilHit.normal.y < -0.2f) pTop.y = Mathf.Max(curY + 0.55f * s, ceilHit.point.y - 0.12f * s);
-                }
-                float castDown = Mathf.Max(0.8f * s, (pTop.y - curY) + maxDrop * s);
-                if (!Physics.Raycast(pTop, Vector3.down, out var g, castDown, U.GroundMask, QueryTriggerInteraction.Ignore))
-                    return Ahead.Drop;
-                if (g.point.y - curY > stepLen * 0.85f + 0.38f * s) { wall = g; return Ahead.Wall; }
-                if (g.point.y > curY + 0.12f * s && g.normal.y < 0.74f) { wall = g; return Ahead.Wall; }
-                if (g.point.y <= curY + 0.12f * s && g.normal.y < 0.52f) return Ahead.Drop;
-                if (Physics.Raycast(pTop, Vector3.down, out var wHit, g.distance, WaterMask, QueryTriggerInteraction.Collide)
-                    && (g.distance - wHit.distance > 0.60f * s))
-                    return Ahead.Drop;
-                if (Physics.CheckSphere(g.point + Vector3.up * (0.52f * s), 0.22f * s, U.GroundMask, QueryTriggerInteraction.Ignore))
-                {
-                    wall = g;
-                    return Ahead.Wall;
-                }
-                curY = g.point.y;
-                prevXZ = nextXZ;
-            }
-            return Ahead.Clear;
+            float look = Mathf.Clamp((1.20f + speed * 0.14f) * s, 1.6f * s, 4.8f * s);
+            var r = QuicksilverGlideHelpers.ProbeFeeler(pos, baseY, dir, s, look, maxDrop, out _, out wall);
+            return r == QuicksilverGlideHelpers.ProbeResult.Clear ? Ahead.Clear
+                : r == QuicksilverGlideHelpers.ProbeResult.Wall ? Ahead.Wall : Ahead.Drop;
         }
 
         // the rancher as the quicksilvers see it (shared, sensed once per physics step): ground speed, the vacpack's suction
@@ -1610,7 +1720,9 @@ namespace ClassicSlimes
             if (cam == null) return;
             try
             {
-                var liveVac = SceneContext.Instance?.PlayerState?.VacuumItem;
+                var sc = SceneContext.Instance;
+                var ps = sc != null ? sc.PlayerState : null;
+                var liveVac = ps != null ? ps.VacuumItem : null;
                 if (liveVac != null) _vacItem = liveVac;
                 else if (_vacItem != null && !_vacItem.isActiveAndEnabled) _vacItem = null;
 
@@ -1639,7 +1751,8 @@ namespace ClassicSlimes
             if (!_vacOn) return false;
             try
             {
-                var set = _vacItem?._tracker?._gameObjSet;
+                var tracker = _vacItem != null ? _vacItem._tracker : null;
+                var set = tracker != null ? tracker._gameObjSet : null;
                 if (go != null && set != null && set.Contains(go)) return true;
             }
             catch { }
@@ -1703,104 +1816,225 @@ namespace ClassicSlimes
             Snd.Play(Snd.QsFizzle, p);
             if (_crackle != null) _crackle.Emit(6);
             _boostUntil = 0f;
+            _surgeUntil = 0f;
+            _trackExciteUntil = 0f;
             _climbUntil = 0f;
             _zigAt = -1f;
             if (Cfg.Diagnostics.Value) ClassicSlimesMod.Log.Msg($"Quicksilver {name} tired out");
         }
 
         /// <summary>
-        /// The runner: long sweeping curves at speed (charged: faster, tighter), swerving smoothly around boulders and drops,
-        /// hugging hills and crests without launching into the air. Chased: outruns the rancher, jinks across clear corridors,
-        /// and only climbs low flat ledges as a last resort when boxed in.
+        /// Immediately damps upward collision pops (slime-vs-slime overtaking bumps, curb lips, rock seams)
+        /// right after PhysX contact resolution so high-speed momentum never converts into vertical sky-launches.
+        /// Bypassed completely when launched from Beatrix's Vacpack, held, seated, or climbing.
+        /// </summary>
+        void DampCollisionPop(Collision col)
+        {
+            if (!Cfg.QuicksilverRuns.Value || _rb == null || _rb.isKinematic || IsSeated || IsVacCaptured() || Time.time < _climbUntil)
+                return;
+            var v = _rb.linearVelocity;
+            if (v.y <= 0.20f) return;
+
+            bool isActorHit = col != null && col.gameObject != null
+                && (col.gameObject.layer == 15 || col.rigidbody != null);
+            if (isActorHit)
+            {
+                float cap = _onTrack ? 0.35f : 0.65f;
+                if (v.y > cap)
+                {
+                    v.y = Mathf.Min(v.y * 0.18f, cap);
+                    _rb.linearVelocity = v;
+                }
+                return;
+            }
+
+            // Terrain / curb / boulder contact: clamp vertical rebound relative to terrain slope (<= 1.35 m/s)
+            float slopeVy = Vector3.ProjectOnPlane(new Vector3(v.x, 0f, v.z), _smoothedNormal).y;
+            float maxUp = Mathf.Clamp(slopeVy + 0.60f, 0.15f, _onTrack ? 1.15f : 1.35f);
+            if (v.y > maxUp)
+            {
+                v.y = maxUp;
+                _rb.linearVelocity = v;
+            }
+        }
+
+        void OnCollisionEnter(Collision col) { try { DampCollisionPop(col); } catch { } }
+        void OnCollisionStay(Collision col) { try { DampCollisionPop(col); } catch { } }
+
+        /// <summary>
+        /// Liquid-smooth ground glider: critically-damped yaw steering, 3-ray + fan obstacle/cliff feelers,
+        /// continuous 1.6 m convex-crest ground-snap adhesion &amp; slope-relative vy capping (zero sky-launches!),
+        /// and tight lane-locked Classic Island Canyon Circuit racing with dynamic pack lanes and Beatrix/gate surges.
         /// </summary>
         void FixedUpdate()
         {
+            _groundedActive = false;
             if (IsSeated)
             {
                 SetNoForces(false);
                 SetRunnerConstraints(false);
-                _climbUntil = 0f;
-                _fleeUntil = 0f;
-                _boostUntil = 0f;
-                _avoidUntil = 0f;
-                _avoidLockUntil = 0f;
+                _climbUntil = 0f; _fleeUntil = 0f; _boostUntil = 0f; _surgeUntil = 0f; _avoidUntil = 0f; _avoidLockUntil = 0f;
                 return;
             }
             if (!Cfg.QuicksilverRuns.Value || _rb == null || _rb.isKinematic || (CoopCompat.IsCoop && !CoopCompat.IsLocallySimulated(_rb)) || IsVacCaptured())
             {
                 SetNoForces(false);
                 SetRunnerConstraints(false);
-                _climbUntil = 0f;
-                _fleeUntil = 0f;
-                _boostUntil = 0f;
-                _avoidUntil = 0f;
-                _avoidLockUntil = 0f;
+                _climbUntil = 0f; _fleeUntil = 0f; _boostUntil = 0f; _surgeUntil = 0f; _avoidUntil = 0f; _avoidLockUntil = 0f;
                 return;
             }
+
             Sense();
             float s = Mathf.Max(0.3f, transform.lossyScale.x);
             float now = Time.time, dt = Time.fixedDeltaTime;
             var pos = transform.position;
+            _trail.CheckTeleportGuard(pos);
+
             bool charged = Charged;
+            bool surging = Surging;
             bool aimed = InVac(gameObject, pos + Vector3.up * (0.5f * s));
             Stamina(now, dt, aimed, charged);
             bool tired = now < _tiredUntil;
             if (now < _climbUntil) { SetRunnerConstraints(true); Climb(pos, s, charged); return; }
-            if (tired && (aimed || (_vacOn && Vector3.Distance(pos, _vacNozzle) < _vacRange + 2.5f))) { SetRunnerConstraints(false); return; }   // worn out: the vacuum gets it
+            if (tired && (aimed || (_vacOn && Vector3.Distance(pos, _vacNozzle) < _vacRange + 2.5f))) { SetRunnerConstraints(false); return; }
             SetRunnerConstraints(true);
 
-            bool hasGround = Physics.Raycast(pos + Vector3.up * (0.45f * s), Vector3.down, out var gndHit, 1.35f * s, U.GroundMask, QueryTriggerInteraction.Ignore);
+            // 1. Primary ground contact + continuous 1.6 m convex-crest adhesion raycast
+            float adhereMax = Mathf.Max(1.60f, 1.65f * s);
+            bool hasGround = Physics.Raycast(pos + Vector3.up * (0.50f * s), Vector3.down, out var gndHit, 1.00f * s + adhereMax, U.GroundMask, QueryTriggerInteraction.Ignore);
             float baseY = hasGround ? gndHit.point.y : pos.y - 0.50f * s;
             float clearance = (pos.y - 0.50f * s) - baseY;
-            if (!hasGround || clearance > 0.42f * s)
+            _lastClearance = hasGround ? clearance : 99f;
+
+            // Check Classic Island Canyon Circuit flow up front so even airborne recovery steers back onto the deck
+            bool onTrack = QuicksilverTrackBridge.TryGetFlow(pos, 26f, out var trackCenter, out var trackTan, out float trackWidth);
+            _onTrack = onTrack;
+
+            // Truly airborne (> 1.6 m above ground or no ground below): hard-cap upward vy immediately & pull down!
+            if (!hasGround || clearance > adhereMax)
             {
                 var airV = _rb.linearVelocity;
-                if (airV.y > 0.35f)
+                if (airV.y > 0.65f) airV.y = 0.65f;
+                if (airV.y > -0.35f) airV.y = Mathf.MoveTowards(airV.y, -0.35f, 48f * dt);
+                if (onTrack && !aimed)
                 {
-                    airV.y = Mathf.MoveTowards(airV.y, 0.15f, 32f * dt);
-                    _rb.linearVelocity = airV;
+                    var toDeck = trackCenter - pos;
+                    toDeck.y = 0f;
+                    float offDist = toDeck.magnitude;
+                    if (offDist > trackWidth * 0.32f)
+                    {
+                        var inward = toDeck / offDist;
+                        var hv = new Vector3(airV.x, 0f, airV.z);
+                        float outDot = Vector3.Dot(hv, -inward);
+                        if (outDot > 0f) hv += inward * (outDot * 0.85f);
+                        hv += inward * Mathf.Min(6.5f, offDist * 0.5f) * dt;
+                        airV.x = hv.x;
+                        airV.z = hv.z;
+                    }
                 }
-                _rb.AddForce(Vector3.down * 18f, ForceMode.Acceleration);
-                _upDir = Vector3.Slerp(_upDir, Vector3.up, 12f * dt).normalized;
+                _rb.linearVelocity = airV;
+                _rb.AddForce(Vector3.down * 32f, ForceMode.Acceleration);
+                _smoothedNormal = Vector3.Slerp(_smoothedNormal, Vector3.up, 1f - Mathf.Exp(-10f * dt)).normalized;
+                _upDir = Vector3.Slerp(_upDir, Vector3.up, 1f - Mathf.Exp(-12f * dt)).normalized;
+                _smoothedYawRate = Mathf.Lerp(_smoothedYawRate, 0f, 1f - Mathf.Exp(-8f * dt));
                 _rb.MoveRotation(Quaternion.LookRotation(Quaternion.Euler(0f, _yaw, 0f) * Vector3.forward, _upDir));
                 return;
             }
 
-            if (!_homeSet || (pos - _home).sqrMagnitude > 60f * 60f) { _home = pos; _homeSet = true; }   // carried somewhere new
-            if (now > _nextTurn) { _nextTurn = now + U.Rand(0.7f, 1.8f); _turnRate = U.Rand(-95f, 95f) * (charged ? 1.6f : 1f); }
+            bool crestAdhesionBand = clearance > 0.32f * s;
+            _groundedActive = clearance <= 0.72f * s;
+            if (!_homeSet || (pos - _home).sqrMagnitude > 60f * 60f) { _home = pos; _homeSet = true; }
+
+            var curHorizDir = Quaternion.Euler(0f, _yaw, 0f) * Vector3.forward;
+            var rawNormal = gndHit.normal.y >= 0.62f ? gndHit.normal : Vector3.up;
+            var curVel = _rb.linearVelocity;
+            float curHorizSpeed = new Vector2(curVel.x, curVel.z).magnitude;
+
+            // Blend underfoot normal with a 0.85 m forward ground probe to anticipate crests & dips smoothly
+            if (curHorizSpeed > 2.5f
+                && Physics.Raycast(new Vector3(pos.x, baseY + 0.90f * s, pos.z) + curHorizDir * (0.85f * s),
+                    Vector3.down, out var frontNrmHit, 2.2f * s, U.GroundMask, QueryTriggerInteraction.Ignore)
+                && frontNrmHit.normal.y >= 0.68f)
+            {
+                rawNormal = Vector3.Slerp(rawNormal, frontNrmHit.normal, 0.35f).normalized;
+            }
+            _smoothedNormal = Vector3.Slerp(_smoothedNormal, rawNormal, 1f - Mathf.Exp(-14f * dt)).normalized;
+
+            // Compute signed lateral offset on the 10 m Classic Island raceway
+            var trackRight = Vector3.right;
+            float lateralErr = 0f;
+            float absLat = 0f;
+            float softTrackMargin = trackWidth * 0.32f; // 3.2 m on 10 m raceway
+            float hardTrackMargin = trackWidth * 0.38f; // 3.8 m hard deck lock
+            if (onTrack)
+            {
+                trackRight = Vector3.Cross(Vector3.up, trackTan);
+                if (trackRight.sqrMagnitude > 1e-4f) trackRight.Normalize();
+                else trackRight = Vector3.right;
+                lateralErr = Vector3.Dot(pos - trackCenter, trackRight);
+                absLat = Mathf.Abs(lateralErr);
+            }
+            _lastTrackLatErr = lateralErr;
+
             var pl = CoopCompat.NearestPlayer(pos, out var nearPlPos, out _);
             var away = Vector3.zero;
             float plDist = float.MaxValue;
             if (pl != null) { away = pos - nearPlPos; away.y = 0f; plDist = away.magnitude; }
-            if (!tired && pl != null && (aimed || plDist < FleeRadius * (charged ? 0.85f : 1f)))
-            {
-                _fleeUntil = Mathf.Max(_fleeUntil, now + 1.8f);
-                _pauseUntil = 0f;
-                _zigAt = -1f;
-            }
-            bool fleeing = !tired && now < _fleeUntil;
-            float maxDrop = fleeing ? 3.5f : pos.y > _home.y + 1.5f ? 5f : 2.1f;
 
-            float? target = null;
+            if (!tired && pl != null)
+            {
+                if (onTrack && !aimed && plDist < 18f && plDist > 3.8f)
+                {
+                    // Beatrix approaches near the raceway: excite into a thrilling surge along the track (don't flee up canyon walls!)
+                    if (now >= _trackExciteUntil - 0.5f)
+                    {
+                        bool freshExcite = now >= _trackExciteUntil;
+                        _trackExciteUntil = now + 2.5f;
+                        if (freshExcite) _trail.EmitBurst(pos + Vector3.up * (0.05f * s), curHorizDir, s, 6, charged, IsRadiant);
+                    }
+                }
+                else if (aimed || plDist < (onTrack ? 3.8f : FleeRadius * (charged ? 0.85f : 1f)))
+                {
+                    _fleeUntil = Mathf.Max(_fleeUntil, now + 1.8f);
+                    _pauseUntil = 0f;
+                    _zigAt = -1f;
+                }
+            }
+
+            bool fleeing = !tired && now < _fleeUntil;
+            surging = Surging;
+            float maxDrop = fleeing ? 3.5f : (onTrack ? 3.0f : (pos.y > _home.y + 1.5f ? 5f : 2.1f));
+
+            // 3. Choose ideal heading & target speed by mode: Flee > Food > Circuit > Smooth Free Roam
+            Vector3 desiredDir = curHorizDir;
             float speed;
+
             if (fleeing)
             {
                 _fledAt = now;
-                speed = Mathf.Min(Mathf.Max(FleeSpeed, _plSpeed * 1.35f + 4.0f) * (charged ? 1.22f : 1f), MaxSpeed * (charged ? 1.18f : 1f));
-                if (aimed) speed *= Mathf.Lerp(0.42f, 0.68f, _stamina);
-                var awayDir = plDist > 0.01f ? away / plDist : transform.forward;
+                speed = Mathf.Min(Mathf.Max(FleeSpeed, _plSpeed * 1.35f + 4.2f) * (charged ? 1.22f : 1f), MaxSpeed * (charged ? 1.18f : 1f));
+                if (aimed) speed *= Mathf.Lerp(0.44f, 0.70f, _stamina);
+                var awayDir = plDist > 0.01f ? away / plDist : curHorizDir;
+                if (onTrack && !aimed)
+                {
+                    // Fleeing on the raceway stays locked to the circuit corridor instead of bolting sideways up mountain walls!
+                    var along = Vector3.Dot(awayDir, trackTan) >= -0.35f ? trackTan : -trackTan;
+                    float fleeCenterPull = absLat > softTrackMargin
+                        ? (lateralErr > 0f ? -1f : 1f) * (0.95f + Mathf.Clamp((absLat - softTrackMargin) * 0.85f, 0f, 2.0f))
+                        : Mathf.Clamp(-lateralErr / Mathf.Max(2.2f, softTrackMargin), -0.65f, 0.65f);
+                    awayDir = (along + trackRight * fleeCenterPull).normalized;
+                }
+
                 var idealDir = awayDir;
                 if (aimed)
                 {
-                    // jink across the suction cone, choosing a clear side before flipping
                     if (now > _nextJink) { _nextJink = now + U.Rand(0.35f, 0.75f); if (U.Rng.NextDouble() < 0.55) _jinkSide = -_jinkSide; }
                     var side = Vector3.Cross(Vector3.up, _vacFwd); side.y = 0f;
                     if (side.sqrMagnitude > 1e-4f)
                     {
                         var sn = side.normalized;
                         var cand1 = (sn * (0.52f * _jinkSide) + awayDir).normalized;
-                        if (Look(pos, baseY, cand1, s, speed, maxDrop, out _) == Ahead.Clear)
-                            idealDir = cand1;
+                        if (Look(pos, baseY, cand1, s, speed, maxDrop, out _) == Ahead.Clear) idealDir = cand1;
                         else
                         {
                             var cand2 = (sn * (-0.52f * _jinkSide) + awayDir).normalized;
@@ -1812,184 +2046,324 @@ namespace ClassicSlimes
                         }
                     }
                 }
+                desiredDir = idealDir;
+            }
+            else if (now < _goalUntil)
+            {
+                var toGoal = _goal - pos; toGoal.y = 0f;
+                if (toGoal.sqrMagnitude > 0.04f) desiredDir = toGoal.normalized;
+                speed = (charged ? ChargedSpeed : RunSpeed) * (now < _boostUntil ? 1.45f : 1f);
+                if (tired) speed = RunSpeed * 0.35f;
+            }
+            else if (onTrack && !tired)
+            {
+                // Tight lane-keeping along Classic Island's 10 m Canyon Circuit:
+                // organic weaving inside +/-2.2 m, progressive centering spring outside +/-3.2 m (deck lock <= 3.8 m)!
+                _home = trackCenter;
+                _pauseUntil = 0f;
 
-                Vector3 chosenDir = idealDir;
-                bool keepAvoid = now < _avoidUntil && _avoidDir.sqrMagnitude > 0.25f
-                    && Look(pos, baseY, _avoidDir, s, speed, maxDrop, out _) == Ahead.Clear;
-                if (keepAvoid && (now < _avoidLockUntil || Look(pos, baseY, idealDir, s, speed, maxDrop, out _) != Ahead.Clear))
+                float laneTarget = Mathf.Clamp((_laneBase + 0.06f * Mathf.Sin(now * 0.45f + _lanePhase)) * trackWidth,
+                    -trackWidth * 0.22f, trackWidth * 0.22f);
+                float centerPull;
+                if (absLat <= softTrackMargin)
                 {
-                    chosenDir = _avoidDir;
+                    centerPull = Mathf.Clamp((laneTarget - lateralErr) / Mathf.Max(1.6f, softTrackMargin), -0.92f, 0.92f);
                 }
                 else
                 {
-                    var idealAhead = Look(pos, baseY, idealDir, s, speed, maxDrop, out var blockHit);
-                    if (idealAhead == Ahead.Clear)
-                    {
-                        _avoidUntil = 0f;
-                        chosenDir = idealDir;
-                    }
-                    else
-                    {
-                        bool found = false;
-                        foreach (float ang in FleeAngles)
-                        {
-                            foreach (float sign in new[] { _avoidSide, -_avoidSide })
-                            {
-                                var cand = Quaternion.Euler(0f, sign * ang, 0f) * idealDir;
-                                if (Look(pos, baseY, cand, s, speed, maxDrop, out _) != Ahead.Clear) continue;
-                                chosenDir = cand;
-                                _avoidDir = cand;
-                                _avoidSide = sign;
-                                _avoidLockUntil = now + 0.28f;
-                                _avoidUntil = now + 0.55f;
-                                found = true;
-                                break;
-                            }
-                            if (found) break;
-                        }
-                        if (!found)
-                        {
-                            if (plDist > 2.4f && Look(pos, baseY, -idealDir, s, speed, maxDrop, out _) == Ahead.Clear)
-                            {
-                                chosenDir = -idealDir;
-                                _avoidDir = chosenDir;
-                                _avoidLockUntil = now + 0.28f;
-                                _avoidUntil = now + 0.55f;
-                            }
-                            else if (idealAhead == Ahead.Wall && TryClimb(now, pos, baseY, idealDir, s, blockHit))
-                            {
-                                return;
-                            }
-                        }
-                    }
+                    // Strengthened centering spring past +/-3.2 m pulls packs cleanly back onto the glowing track deck!
+                    float excess = absLat - softTrackMargin;
+                    float springMag = 0.95f + Mathf.Clamp(excess * 0.95f, 0f, 2.55f);
+                    centerPull = (lateralErr > 0f ? -1f : 1f) * springMag;
                 }
-                target = YawOf(chosenDir);
+                desiredDir = (trackTan + trackRight * centerPull).normalized;
+
+                float baseTrackSpeed = charged ? ChargedSpeed * 1.24f : RunSpeed * 1.22f;
+                if (now < _trackExciteUntil) baseTrackSpeed = Mathf.Max(baseTrackSpeed, 15.8f);
+                if (now < _surgeUntil) baseTrackSpeed = Mathf.Max(baseTrackSpeed, 20.0f);
+                if (now < _boostUntil) baseTrackSpeed *= 1.15f;
+                speed = Mathf.Min(baseTrackSpeed * _paceFactor, MaxSpeed * (charged ? 1.12f : 0.96f));
+                if (absLat > hardTrackMargin)
+                    speed *= Mathf.Lerp(1f, 0.72f, Mathf.InverseLerp(hardTrackMargin, hardTrackMargin + 3.5f, absLat));
             }
             else
             {
-                if (now < _goalUntil) target = YawOf(_goal - pos);
+                // Off-circuit smooth sweeping roam (graceful curves, no jerky angular snaps)
+                if (now > _nextTurn)
+                {
+                    _nextTurn = now + U.Rand(1.1f, 2.6f);
+                    _wanderTargetCurv = U.Rand(-58f, 58f) * (charged ? 1.35f : 1f);
+                }
+                _wanderCurv = Mathf.Lerp(_wanderCurv, _wanderTargetCurv, 1f - Mathf.Exp(-3.2f * dt));
+                desiredDir = Quaternion.Euler(0f, _wanderCurv * 0.25f, 0f) * curHorizDir;
+
+                var toHome = _home - pos; toHome.y = 0f;
+                if (toHome.magnitude > TetherRadius)
+                {
+                    if (now - _fledAt < 3f) _home = pos;
+                    else desiredDir = toHome.normalized;
+                }
+
+                speed = now < _pauseUntil ? 0f : (charged ? ChargedSpeed : RunSpeed) * (now < _boostUntil || now < _surgeUntil ? 1.42f : 1f) * _paceFactor;
+                if (tired) speed = RunSpeed * 0.30f;
+                if (now > _nextPause)
+                {
+                    _nextPause = now + U.Rand(6f, 13f);
+                    if (!charged && !fleeing && !surging) _pauseUntil = now + U.Rand(0.5f, 1.5f);
+                }
+            }
+
+            // 4. Anti-stuck monitor (prevents nose-grinding against rocks/pillars or spinning in place)
+            if (!_stuckPosSet) { _stuckPos = pos; _stuckPosSet = true; _stuckCheckAt = now + 0.45f; }
+            else if (now >= _stuckCheckAt)
+            {
+                _stuckCheckAt = now + 0.45f;
+                if (speed > 3.0f && (new Vector2(pos.x - _stuckPos.x, pos.z - _stuckPos.z)).sqrMagnitude < 0.35f * 0.35f)
+                {
+                    _avoidSide = onTrack && absLat > 1.2f ? (lateralErr > 0f ? -1f : 1f) : -_avoidSide;
+                    _avoidDir = onTrack
+                        ? (trackTan * 0.55f + trackRight * (_avoidSide * 0.85f)).normalized
+                        : Quaternion.Euler(0f, _avoidSide * 115f, 0f) * curHorizDir;
+                    _avoidLockUntil = now + 0.35f;
+                    _avoidUntil = now + 0.50f;
+                }
+                _stuckPos = pos;
+            }
+
+            // 5. 3-Ray + Fan Forward Feeler Obstacle & Cliff-Drop Avoidance (zero-allocation, inward-biased on track)
+            if (speed > 0.2f)
+            {
+                float lookDist = Mathf.Clamp((1.30f + speed * 0.15f) * s, 1.8f * s, 5.2f * s);
+                bool keepAvoid = now < _avoidUntil && _avoidDir.sqrMagnitude > 0.25f
+                    && (!onTrack || absLat <= hardTrackMargin)
+                    && QuicksilverGlideHelpers.ProbeFeeler(pos, baseY, _avoidDir, s, lookDist * 0.85f, maxDrop, out _, out _) == QuicksilverGlideHelpers.ProbeResult.Clear;
+
+                if (keepAvoid && (now < _avoidLockUntil
+                    || QuicksilverGlideHelpers.ProbeFeeler(pos, baseY, desiredDir, s, lookDist, maxDrop, out _, out _) != QuicksilverGlideHelpers.ProbeResult.Clear))
+                {
+                    desiredDir = _avoidDir;
+                }
                 else
                 {
-                    var toHome = _home - pos; toHome.y = 0f;
-                    if (toHome.magnitude > TetherRadius)
+                    var probeC = QuicksilverGlideHelpers.ProbeFeeler(pos, baseY, desiredDir, s, lookDist, maxDrop, out _, out var hitC);
+                    var leftDir = Quaternion.Euler(0f, -28f, 0f) * desiredDir;
+                    var rightDir = Quaternion.Euler(0f, 28f, 0f) * desiredDir;
+                    var probeL = QuicksilverGlideHelpers.ProbeFeeler(pos, baseY, leftDir, s, lookDist * 0.90f, maxDrop, out float fracL, out _);
+                    var probeR = QuicksilverGlideHelpers.ProbeFeeler(pos, baseY, rightDir, s, lookDist * 0.90f, maxDrop, out float fracR, out _);
+
+                    if (probeC == QuicksilverGlideHelpers.ProbeResult.Clear)
                     {
-                        if (now - _fledAt < 3f) _home = pos;   // ran off somewhere new: roam there
-                        else target = YawOf(toHome);
+                        _avoidUntil = 0f;
+                        // Proportional graceful curve-around when a side feeler approaches a rock, curb, tree, wall, or cliff!
+                        float repulse = 0f;
+                        if (probeL != QuicksilverGlideHelpers.ProbeResult.Clear) repulse += (1f - fracL);
+                        if (probeR != QuicksilverGlideHelpers.ProbeResult.Clear) repulse -= (1f - fracR);
+                        if (Mathf.Abs(repulse) > 0.04f)
+                            desiredDir = Quaternion.Euler(0f, Mathf.Clamp(repulse * 42f, -38f, 38f), 0f) * desiredDir;
+                    }
+                    else
+                    {
+                        // Center feeler sees obstacle/drop: prefer steering INWARD toward track centerline when on circuit!
+                        float pref = (onTrack && absLat > 1.5f)
+                            ? (lateralErr > 0f ? -1f : 1f)
+                            : ((fracR > fracL + 0.08f) ? 1f : (fracL > fracR + 0.08f) ? -1f : _avoidSide);
+                        var fan = fleeing ? FleeAngles : RoamAngles;
+                        bool found = false;
+                        for (int ai = 0; ai < fan.Length && !found; ai++)
+                        {
+                            float ang = fan[ai];
+                            for (int si = 0; si < 2; si++)
+                            {
+                                float sign = si == 0 ? pref : -pref;
+                                var cand = Quaternion.Euler(0f, sign * ang, 0f) * desiredDir;
+                                if (QuicksilverGlideHelpers.ProbeFeeler(pos, baseY, cand, s, lookDist * 0.92f, maxDrop, out _, out _) != QuicksilverGlideHelpers.ProbeResult.Clear)
+                                    continue;
+                                desiredDir = cand;
+                                _avoidDir = cand;
+                                _avoidSide = sign;
+                                _avoidLockUntil = now + 0.24f;
+                                _avoidUntil = now + 0.48f;
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found)
+                        {
+                            if (onTrack && absLat > softTrackMargin)
+                            {
+                                // Always steer directly back onto the track deck instead of climbing surrounding walls
+                                desiredDir = (trackTan * 0.45f + trackRight * (lateralErr > 0f ? -0.90f : 0.90f)).normalized;
+                                speed *= 0.65f;
+                            }
+                            else if (fleeing && plDist > 2.4f && Look(pos, baseY, -desiredDir, s, speed, maxDrop, out _) == Ahead.Clear)
+                            {
+                                desiredDir = -desiredDir;
+                                _avoidDir = desiredDir;
+                                _avoidLockUntil = now + 0.28f;
+                                _avoidUntil = now + 0.52f;
+                            }
+                            else if (!onTrack && !ClassicIsland.IsOnIsland(pos) && probeC == QuicksilverGlideHelpers.ProbeResult.Wall && !tired
+                                && (fleeing || pos.y < _home.y - 2.0f)
+                                && TryClimb(now, pos, baseY, desiredDir, s, hitC))
+                            {
+                                return;
+                            }
+                            else
+                            {
+                                desiredDir = Quaternion.Euler(0f, pref * 95f, 0f) * curHorizDir;
+                                speed *= 0.42f;
+                            }
+                        }
                     }
                 }
-                speed = now < _pauseUntil ? 0f : (charged ? ChargedSpeed : RunSpeed) * (now < _boostUntil ? 1.5f : 1f);
-                if (tired) speed = RunSpeed * 0.3f;
             }
 
-            float maxTurn = (fleeing ? 560f : charged ? 340f : 220f) * dt;
-            if (fleeing && target.HasValue)
-            {
-                var curDir = Quaternion.Euler(0f, _yaw, 0f) * Vector3.forward;
-                float turnErr = Mathf.Abs(Mathf.DeltaAngle(_yaw, target.Value));
-                if (turnErr > 12f && Look(pos, baseY, curDir, s, speed * 0.55f, maxDrop, out _) != Ahead.Clear)
-                {
-                    maxTurn = 900f * dt;
-                    speed *= Mathf.Lerp(1f, 0.35f, Mathf.InverseLerp(15f, 75f, turnErr));
-                }
-            }
-            if (target.HasValue) _yaw = Mathf.MoveTowardsAngle(_yaw, target.Value, maxTurn);
-            else _yaw += _turnRate * dt;
+            // 6. Critically-damped agile yaw steering (zero jerky heading snaps!)
+            float desiredYaw = YawOf(desiredDir);
+            float turnErr = Mathf.Abs(Mathf.DeltaAngle(_yaw, desiredYaw));
+            float smoothTime = fleeing ? 0.065f : (onTrack && absLat > softTrackMargin) ? 0.075f : (charged || surging) ? 0.095f : onTrack ? 0.110f : 0.15f;
+            float maxYawSpeed = fleeing ? 520f : (onTrack && absLat > softTrackMargin) ? 440f : (charged || surging) ? 350f : onTrack ? 300f : 230f;
+
+            // Slow slightly into very sharp hairpin corners so it hugs curves instead of drifting wide into curbs/rocks
+            if (turnErr > 24f && speed > 2f)
+                speed *= Mathf.Lerp(1f, fleeing ? 0.52f : 0.64f, Mathf.InverseLerp(24f, 95f, turnErr));
+
+            float prevYaw = _yaw;
+            _yaw = Mathf.SmoothDampAngle(_yaw, desiredYaw, ref _yawVel, smoothTime, maxYawSpeed, dt);
+            float instYawRate = dt > 1e-4f ? Mathf.DeltaAngle(prevYaw, _yaw) / dt : 0f;
+            _smoothedYawRate = Mathf.Lerp(_smoothedYawRate, instYawRate, 1f - Mathf.Exp(-12f * dt));
+
             var dir = Quaternion.Euler(0f, _yaw, 0f) * Vector3.forward;
 
-            if (!fleeing && speed > 0f)
-            {
-                var a = Look(pos, baseY, dir, s, speed, maxDrop, out var wall);
-                if (a != Ahead.Clear)
-                {
-                    bool found = false;
-                    float pref = _turnRate >= 0f ? 1f : -1f;
-                    foreach (float ang in RoamAngles)
-                    {
-                        foreach (float sign in new[] { pref, -pref })
-                        {
-                            var cand = Quaternion.Euler(0f, sign * ang, 0f) * dir;
-                            if (Look(pos, baseY, cand, s, speed, maxDrop, out _) != Ahead.Clear) continue;
-                            _yaw = Mathf.MoveTowardsAngle(_yaw, YawOf(cand), 520f * dt);
-                            _turnRate = sign * Mathf.Abs(_turnRate);
-                            dir = Quaternion.Euler(0f, _yaw, 0f) * Vector3.forward;
-                            found = true;
-                            break;
-                        }
-                        if (found) break;
-                    }
-                    if (!found)
-                    {
-                        if (a == Ahead.Wall && !tired && pos.y < _home.y - 2.0f && TryClimb(now, pos, baseY, dir, s, wall)) return;
-                        _yaw += pref * 540f * dt;
-                        speed *= 0.35f;
-                        dir = Quaternion.Euler(0f, _yaw, 0f) * Vector3.forward;
-                    }
-                }
-            }
-
-            // On a steep rock face (>42 deg): slide horizontally downhill off the boulder instead of pushing up it.
-            if (gndHit.normal.y < 0.74f)
+            // On a steep rock face (>42 deg): slide smoothly downhill off the boulder instead of grinding up it
+            if (gndHit.normal.y < 0.72f)
             {
                 var downXZ = new Vector3(gndHit.normal.x, 0f, gndHit.normal.z);
                 if (downXZ.sqrMagnitude > 1e-4f)
                 {
-                    dir = (downXZ.normalized * 0.72f + dir * 0.28f).normalized;
+                    dir = (downXZ.normalized * 0.70f + dir * 0.30f).normalized;
                     _yaw = YawOf(dir);
                 }
             }
 
-            // Project desired heading onto walkable slope & damp upward velocity before hill crests so it never launches into the air.
-            var gndNormal = gndHit.normal.y >= 0.74f ? gndHit.normal : Vector3.up;
-            var slopeDir = Vector3.ProjectOnPlane(dir, gndNormal);
+            // 7. Terrain-contour velocity projection, convex-crest anticipation & hard anti-launch vy cap!
+            var slopeDir = Vector3.ProjectOnPlane(dir, _smoothedNormal);
             slopeDir = slopeDir.sqrMagnitude > 1e-4f ? slopeDir.normalized : dir;
-            float crestDist = Mathf.Clamp(speed * 0.08f, 0.55f, 1.5f) * s;
-            var aheadOrigin = new Vector3(pos.x, baseY + 1.2f * s, pos.z) + dir * crestDist;
-            if (Physics.Raycast(aheadOrigin, Vector3.down, out var aheadGnd, 2.6f * s, U.GroundMask, QueryTriggerInteraction.Ignore))
+
+            float crestDist = Mathf.Clamp(speed * 0.09f, 0.60f, 1.85f) * s;
+            float aheadChordSlopeY = float.PositiveInfinity;
+            var aheadOrigin = new Vector3(pos.x, baseY + 1.35f * s, pos.z) + dir * crestDist;
+            if (Physics.Raycast(aheadOrigin, Vector3.down, out var aheadGnd, 3.2f * s, U.GroundMask, QueryTriggerInteraction.Ignore))
             {
                 var chord = (dir * crestDist + Vector3.up * (aheadGnd.point.y - baseY)).normalized;
+                aheadChordSlopeY = chord.y;
                 if (slopeDir.y > chord.y) slopeDir = chord;
             }
             else if (slopeDir.y > 0f)
             {
+                aheadChordSlopeY = 0f;
                 slopeDir.y = 0f;
                 slopeDir.Normalize();
             }
-            if (slopeDir.y > 0.52f)
+            // Mid-crest check catches tight convex humps right under the nose before leaving the ground
+            var midOrigin = new Vector3(pos.x, baseY + 1.10f * s, pos.z) + dir * (crestDist * 0.45f);
+            if (Physics.Raycast(midOrigin, Vector3.down, out var midGnd, 2.6f * s, U.GroundMask, QueryTriggerInteraction.Ignore))
             {
-                slopeDir.y = 0.52f;
+                var midChord = (dir * (crestDist * 0.45f) + Vector3.up * (midGnd.point.y - baseY)).normalized;
+                if (midChord.y < aheadChordSlopeY) aheadChordSlopeY = midChord.y;
+                if (slopeDir.y > midChord.y) slopeDir = midChord;
+            }
+
+            // Cap climb slope projection so high-speed ramps never build huge vertical launch velocity
+            float maxSlopeY = onTrack ? 0.14f : 0.30f;
+            if (slopeDir.y > maxSlopeY)
+            {
+                slopeDir.y = maxSlopeY;
                 slopeDir.Normalize();
             }
 
             var targetVel = slopeDir * speed;
-            if (clearance > 0.04f * s)
-                targetVel.y -= Mathf.Clamp((clearance / s - 0.04f) * 18f, 0f, 6.5f);
+
+            // Continuous ground-snap adhesion pull whenever clearance opens over a convex crest (0.03..1.60 m)
+            if (crestAdhesionBand)
+            {
+                float snapPull = Mathf.Clamp((clearance - 0.04f * s) * 15f, 2.5f, 11.0f);
+                targetVel.y = Mathf.Min(targetVel.y, -snapPull);
+            }
+            else if (clearance > 0.03f * s)
+            {
+                targetVel.y -= Mathf.Clamp((clearance / s - 0.03f) * 24f, 0f, 8.5f);
+            }
 
             var v = _rb.linearVelocity;
-            float maxUpY = Mathf.Max(0.15f, targetVel.y + 0.20f);
-            if (v.y > maxUpY)
+
+            // Strengthened lateral deck-lock spring outside +/-3.2 m on the 10 m raceway: damp outward drift immediately
+            if (onTrack && !aimed && absLat > softTrackMargin)
             {
-                v.y = maxUpY;
-                _rb.linearVelocity = v;
+                float latVel = Vector3.Dot(v, trackRight);
+                if (latVel * lateralErr > 0f)
+                {
+                    float damp = absLat > hardTrackMargin ? 0.85f : 0.50f;
+                    v -= trackRight * (latVel * damp);
+                }
+                float springPush = Mathf.Clamp((absLat - softTrackMargin) * 5.5f, 0.8f, 9.5f);
+                targetVel += trackRight * (lateralErr > 0f ? -springPush : springPush);
             }
+
+            // Hard slope-relative upward velocity cap (<= 1.35 m/s grounded; <= 0.25 m/s in crest-adhesion band)
+            float planeVy = Vector3.ProjectOnPlane(v, rawNormal).y;
+            float horizSlopeVy = Vector3.ProjectOnPlane(new Vector3(v.x, 0f, v.z), rawNormal).y;
+            float terrainVy = Mathf.Min(planeVy, horizSlopeVy);
+            if (aheadChordSlopeY < 5f)
+                terrainVy = Mathf.Min(terrainVy, aheadChordSlopeY * Mathf.Max(curHorizSpeed, speed * 0.5f));
+
+            float maxUpY = crestAdhesionBand
+                ? Mathf.Clamp(terrainVy + 0.15f, -0.50f, 0.25f)
+                : (clearance > 0.10f * s
+                    ? Mathf.Clamp(terrainVy + 0.30f, 0.05f, 0.55f)
+                    : Mathf.Clamp(terrainVy + 0.60f, 0.08f, 1.35f));
+
+            if (targetVel.y > maxUpY) targetVel.y = maxUpY;
+            if (v.y > maxUpY) v.y = maxUpY;
+            _rb.linearVelocity = v;
+
             var dv = targetVel - v;
-            if (clearance > 0.06f * s && dv.y > 0f) dv.y = 0f;
-            float maxDv = (fleeing ? FleeGrip : Grip) * (charged ? 1.45f : 1f) * (tired ? 0.4f : 1f) * dt;
+            if (clearance > 0.05f * s && dv.y > 0f) dv.y = 0f;
+            float gripBase = fleeing ? FleeGrip : (onTrack ? Grip * 1.32f : Grip);
+            float maxDv = gripBase * (charged || surging ? 1.45f : 1f) * (tired ? 0.42f : 1f) * dt;
             if (dv.magnitude > maxDv) dv = dv.normalized * maxDv;
+            if (v.y + dv.y > maxUpY) dv.y = Mathf.Min(dv.y, maxUpY - v.y);
             _rb.AddForce(dv, ForceMode.VelocityChange);
-            if (gndHit.normal.y >= 0.74f) _rb.AddForce(-gndHit.normal * (fleeing ? 26f : 16f), ForceMode.Acceleration);
-            var wantUp = gndHit.normal.y >= 0.74f ? Vector3.Slerp(Vector3.up, gndHit.normal, 0.50f).normalized : Vector3.up;
-            _upDir = Vector3.Slerp(_upDir, wantUp, 14f * dt).normalized;
-            var horizFwd = Quaternion.Euler(0f, _yaw, 0f) * Vector3.forward;
-            var lookFwd = Vector3.ProjectOnPlane(horizFwd, _upDir);
-            if (lookFwd.sqrMagnitude < 1e-4f) lookFwd = horizFwd;
-            lookFwd.Normalize();
-            if (lookFwd.y < -0.10f) { lookFwd.y = -0.10f; lookFwd.Normalize(); }
-            _rb.MoveRotation(Quaternion.LookRotation(lookFwd, _upDir));
-            if (now > _nextPause)
+
+            // Speed-proportional aerodynamic downforce keeps Quicksilver glued over rolling hills, crests & banked turns
+            if (crestAdhesionBand)
             {
-                _nextPause = now + U.Rand(5f, 12f);
-                if (!charged && !fleeing) _pauseUntil = now + U.Rand(0.6f, 1.8f);
+                float adhereForce = Mathf.Clamp(36f + speed * 1.45f, 36f, 64f);
+                _rb.AddForce(-_smoothedNormal * adhereForce, ForceMode.Acceleration);
             }
+            else if (gndHit.normal.y >= 0.62f)
+            {
+                float downforce = Mathf.Clamp((fleeing ? 28f : 20f) + speed * 1.35f, 20f, 52f);
+                _rb.AddForce(-_smoothedNormal * downforce, ForceMode.Acceleration);
+            }
+
+            // Track forward acceleration for visual speed-pitch
+            float newHorizSpeed = new Vector2(v.x + dv.x, v.z + dv.z).magnitude;
+            float instAccel = dt > 1e-4f ? (newHorizSpeed - _prevHorizSpeed) / dt : 0f;
+            _prevHorizSpeed = newHorizSpeed;
+            _smoothedAccel = Mathf.Lerp(_smoothedAccel, instAccel, 1f - Mathf.Exp(-8f * dt));
+
+            // Smooth terrain-hugging root orientation (banking & forward lean apply at 60-144 FPS in LateUpdate)
+            var wantUp = gndHit.normal.y >= 0.68f ? Vector3.Slerp(Vector3.up, _smoothedNormal, 0.58f).normalized : Vector3.up;
+            _upDir = Vector3.Slerp(_upDir, wantUp, 1f - Mathf.Exp(-14f * dt)).normalized;
+            var lookFwd = Vector3.ProjectOnPlane(dir, _upDir);
+            if (lookFwd.sqrMagnitude < 1e-4f) lookFwd = dir;
+            lookFwd.Normalize();
+            if (lookFwd.y < -0.14f) { lookFwd.y = -0.14f; lookFwd.Normalize(); }
+            var rootRot = Quaternion.LookRotation(lookFwd, _upDir);
+            if (!_posture.HasVisualRoot)
+                rootRot = rootRot * Quaternion.Euler(_posture.PitchDeg, 0f, _posture.RollDeg);
+            _rb.MoveRotation(rootRot);
         }
 
         /// <summary>Only when boxed in: low step onto a flat ledge up to ClimbHeight bodies on a long cooldown.</summary>
@@ -2042,8 +2416,8 @@ namespace ClassicSlimes
         {
             float now = Time.time;
             var v = _rb != null ? _rb.linearVelocity : Vector3.zero;
-            float pitch = transform.eulerAngles.x; if (pitch > 180f) pitch -= 360f;
-            return $"{name} v {new Vector2(v.x, v.z).magnitude:0.0}/{v.y:0.0} pitch {pitch:0.0} stamina {_stamina:0.00} tired {now < _tiredUntil} flee {now < _fleeUntil} climb {now < _climbUntil} " +
+            return $"{name} v {new Vector2(v.x, v.z).magnitude:0.0}/{v.y:0.0} bank {_posture.RollDeg:0.0} pitch {_posture.PitchDeg:0.0} track {_onTrack} lat {_lastTrackLatErr:0.00}m clr {_lastClearance:0.00}m " +
+                   $"trail {_trail.CurrentTrailTime:0.00}s sparks {_trail.CurrentSparkRate:0.0}/m stamina {_stamina:0.00} tired {now < _tiredUntil} flee {now < _fleeUntil} climb {now < _climbUntil} " +
                    $"charged {Charged} grounded {U.Grounded(transform, Mathf.Max(0.3f, transform.lossyScale.x))} rancher {_plSpeed:0.0} m/s vac {_vacOn} in {InVac(transform.position + Vector3.up * 0.5f)} noForces {_noForces} home {Vector3.Distance(_home, transform.position):0}m";
         }
 
@@ -2052,18 +2426,26 @@ namespace ClassicSlimes
             try { if (_chargedLook) SetChargedLook(false); } catch { }
             SetNoForces(false);
             SetRunnerConstraints(false);
+            _posture.Restore();
+            _trail.ClearImmediate();
             _climbUntil = 0f;
+            _surgeUntil = 0f;
+            _trackExciteUntil = 0f;
+            _groundedActive = false;
         }
 
         public void Overcharge(float seconds)
         {
             float now = Time.time;
             _chargedUntil = Mathf.Max(_chargedUntil, now) + seconds;
-            var p = transform.position + Vector3.up * (0.6f * transform.lossyScale.x);
+            _surgeUntil = Mathf.Max(_surgeUntil, now + 2.4f);
+            float s = Mathf.Max(0.3f, transform.lossyScale.x);
+            var p = transform.position + Vector3.up * (0.05f * s);
             Fx.Play("FX HyperSlimeCharge", p, 0.6f);
             Snd.Play(Snd.QsHit, p);
             if (_crackle != null) _crackle.Emit(12);
-            _nextDash = Mathf.Min(_nextDash, now + 0.4f);   // jolts into motion
+            _trail.EmitBurst(p, transform.forward, s, 10, true, IsRadiant);
+            _nextDash = Mathf.Min(_nextDash, now + 0.5f);
         }
 
         void Update()
@@ -2095,9 +2477,9 @@ namespace ClassicSlimes
             if (_wasCharged && !charged) Discharge();
             _wasCharged = charged;
             Snd.SetPlaying(_loop, charged && !held);
-            UpdateStreak(held, charged);
             if (held) return;
-            float s = transform.lossyScale.x;
+
+            float s = Mathf.Max(0.3f, transform.lossyScale.x);
             var center = transform.position + Vector3.up * (0.6f * s);
             if (now > _nextShine)
             {
@@ -2109,8 +2491,9 @@ namespace ClassicSlimes
             if (_zigAt > 0f && now > _zigAt && localSim) Zig(posed);
             if (now > _nextDash)
             {
-                _nextDash = now + U.Rand(2.5f, 6f) * (charged ? 0.45f : 1f);
-                if (localSim && !posed && !Tired && now >= _fleeUntil && now >= _climbUntil && U.Grounded(transform, s)) Dash(charged, center);
+                _nextDash = now + U.Rand(2.5f, 6f) * (charged ? 0.55f : 1f);
+                if (localSim && !posed && !Tired && !_onTrack && now >= _fleeUntil && now >= _climbUntil && U.Grounded(transform, s))
+                    Dash(charged, center);
             }
             if (!charged)
             {
@@ -2144,6 +2527,34 @@ namespace ClassicSlimes
             }
         }
 
+        void LateUpdate()
+        {
+            float dt = Time.deltaTime;
+            bool heldOrSeated = IsVacCaptured() || IsSeated;
+            bool kinematic = _rb == null || _rb.isKinematic;
+            float s = Mathf.Max(0.3f, transform.lossyScale.x);
+
+            var vel = !kinematic ? _rb.linearVelocity : Vector3.zero;
+            if (!heldOrSeated && !kinematic && Cfg.QuicksilverRuns.Value && Time.time >= _climbUntil && vel.y > 1.35f)
+            {
+                vel.y = 1.35f;
+                _rb.linearVelocity = vel;
+            }
+            float worldSpeed = vel.magnitude;
+            float horizSpeed = new Vector2(vel.x, vel.z).magnitude;
+
+            bool postureActive = Cfg.QuicksilverRuns.Value && !heldOrSeated && !kinematic && _groundedActive;
+            try { _posture.Tick(dt, postureActive, _smoothedYawRate, horizSpeed, _smoothedAccel); }
+            catch (Exception e) { if (Diag.Enabled) ClassicSlimesMod.Log.Warning("QsPosture: " + e.Message); }
+
+            try
+            {
+                _trail.Tick(dt, transform.position, transform.forward, worldSpeed, _posture.RollDeg, s,
+                    heldOrSeated, kinematic, Charged, Surging, IsRadiant);
+            }
+            catch (Exception e) { if (Diag.Enabled) ClassicSlimesMod.Log.Warning("QsTrail: " + e.Message); }
+        }
+
         /// <summary>Overcharged look: swap the quicksilver body/crest materials for the electric-blue (or Radiant plasma) charged copy.</summary>
         void SetChargedLook(bool on)
         {
@@ -2165,7 +2576,8 @@ namespace ClassicSlimes
                         bool isRadMat = m.name.Contains("QsRadiant", StringComparison.Ordinal);
                         bool isBaseMat = m.name.Contains("Quicksilver", StringComparison.Ordinal);
                         if (!isRadMat && !isBaseMat) continue;
-                        var target = (isRadMat || rad) ? (RadiantLooks.QsRadiantChargedMat ?? Visuals.QsChargedMat) : Visuals.QsChargedMat;
+                        var radMat = RadiantLooks.QsRadiantChargedMat;
+                        var target = (isRadMat || rad) ? (radMat != null ? radMat : Visuals.QsChargedMat) : Visuals.QsChargedMat;
                         if (target == null || m == target) continue;
                         _swaps.Add(new Swap { R = r, I = i, Orig = m, Applied = target });
                         mats[i] = target;
@@ -2194,65 +2606,37 @@ namespace ClassicSlimes
             if (_crackle != null) _crackle.Emit(10);
         }
 
-        /// <summary>Silver (charged: electric-blue / radiant rose-plasma) layered speed ribbons while moving fast; hysteresis so it doesn't stutter.</summary>
-        void UpdateStreak(bool held, bool charged)
-        {
-            if (_streak == null && _streakCore == null) return;
-            if (held)
-            {
-                _streakOn = false;
-                if (_streak != null) { _streak.emitting = false; _streak.Clear(); }
-                if (_streakCore != null) { _streakCore.emitting = false; _streakCore.Clear(); }
-                return;
-            }
-            float v = _rb != null && !_rb.isKinematic ? _rb.linearVelocity.magnitude : 0f;
-            bool on = _streakOn ? v > 1.1f : v > 2.0f;
-            if (on != _streakOn)
-            {
-                _streakOn = on;
-                if (_streak != null) _streak.emitting = on;
-                if (_streakCore != null) _streakCore.emitting = on;
-            }
-            if (!on) return;
-            bool rad = IsRadiant;
-            if (_streak != null)
-            {
-                _streak.time = charged ? 0.62f : 0.48f;
-                _streak.startColor = rad ? (charged ? RadChargedHead : RadStreakHead) : (charged ? ChargedHead : StreakHead);
-                _streak.endColor = rad ? (charged ? RadChargedTail : RadStreakTail) : (charged ? ChargedTail : StreakTail);
-            }
-            if (_streakCore != null)
-            {
-                _streakCore.time = charged ? 0.46f : 0.34f;
-                _streakCore.startColor = rad ? (charged ? RadChargedCoreHead : RadCoreHead) : (charged ? ChargedCoreHead : StreakCoreHead);
-                _streakCore.endColor = rad ? (charged ? RadChargedCoreTail : RadCoreTail) : (charged ? ChargedCoreTail : StreakCoreTail);
-            }
-        }
-
         /// <summary>Dev: dash right now (away from the camera's right so it crosses the view).</summary>
-        public void DevDash() => Dash(Charged, transform.position + Vector3.up * 0.6f);
+        public void DevDash() => Dash(Charged, transform.position + Vector3.up * (0.05f * Mathf.Max(0.3f, transform.lossyScale.x)));
 
         static readonly float[] DashAngles = { 45f, -45f, 90f, -90f, 180f };
 
         void Dash(bool charged, Vector3 center)
         {
             if (_rb == null || _rb.isKinematic) return;
+            float s = Mathf.Max(0.3f, transform.lossyScale.x);
             Vector3 dir;
-            var pl = U.Player;
-            if (!charged && pl != null && U.DistToPlayer(center) < 9f && U.Rng.NextDouble() < 0.7)
-                dir = Quaternion.Euler(0f, U.Rand(-35f, 35f), 0f) * (transform.position - pl.transform.position);   // skittish: darts away
+            if (_onTrack && QuicksilverTrackBridge.TryGetFlow(transform.position, 26f, out _, out var tTan, out _))
+            {
+                dir = tTan;
+            }
             else
-                dir = Quaternion.Euler(0f, U.Rand(-50f, 50f), 0f) * transform.forward;
+            {
+                var pl = U.Player;
+                if (!charged && pl != null && U.DistToPlayer(center) < 9f && U.Rng.NextDouble() < 0.7)
+                    dir = Quaternion.Euler(0f, U.Rand(-35f, 35f), 0f) * (transform.position - pl.transform.position);
+                else
+                    dir = Quaternion.Euler(0f, U.Rand(-45f, 45f), 0f) * transform.forward;
+            }
             dir.y = 0f;
             if (dir.sqrMagnitude < 0.01f) dir = Vector3.forward;
             dir.Normalize();
             if (Cfg.QuicksilverRuns.Value)
             {
-                float s = Mathf.Max(0.3f, transform.lossyScale.x);
                 var pos = transform.position;
-                bool hasGnd = Physics.Raycast(pos + Vector3.up * (0.45f * s), Vector3.down, out var gndHit, 1.35f * s, U.GroundMask, QueryTriggerInteraction.Ignore);
+                bool hasGnd = Physics.Raycast(pos + Vector3.up * (0.45f * s), Vector3.down, out var gndHit, 1.45f * s, U.GroundMask, QueryTriggerInteraction.Ignore);
                 float baseY = hasGnd ? gndHit.point.y : pos.y - 0.50f * s;
-                var gndNormal = (hasGnd && gndHit.normal.y >= 0.74f) ? gndHit.normal : Vector3.up;
+                var gndNormal = (hasGnd && gndHit.normal.y >= 0.70f) ? gndHit.normal : Vector3.up;
                 float checkSpd = charged ? ChargedSpeed : RunSpeed;
                 if (Look(pos, baseY, dir, s, checkSpd, 2.1f, out _) != Ahead.Clear)
                 {
@@ -2271,62 +2655,65 @@ namespace ClassicSlimes
                 }
                 var dashDir = Vector3.ProjectOnPlane(dir, gndNormal);
                 dashDir = dashDir.sqrMagnitude > 1e-4f ? dashDir.normalized : dir;
-                if (dashDir.y > 0.12f) { dashDir.y = 0.12f; dashDir.Normalize(); }
-                // a burst of speed along the ground (the runner keeps it on its new heading for a moment)
-                _yaw = YawOf(dir);
-                _boostUntil = Time.time + 0.7f;
+                if (dashDir.y > 0.08f) { dashDir.y = 0.08f; dashDir.Normalize(); }
+                _boostUntil = Time.time + 0.85f;
+                _surgeUntil = Mathf.Max(_surgeUntil, Time.time + 0.95f);
                 _pauseUntil = 0f;
-                _rb.AddForce(dashDir * (charged ? 5.5f : 3.8f), ForceMode.VelocityChange);
+                _rb.AddForce(dashDir * (charged ? 5.2f : 3.8f), ForceMode.VelocityChange);
                 var dv = _rb.linearVelocity;
-                if (dv.y > 0.35f) { dv.y = 0.35f; _rb.linearVelocity = dv; }
+                if (dv.y > 0.25f) { dv.y = 0.25f; _rb.linearVelocity = dv; }
+                _trail.EmitBurst(center, dashDir, s, charged ? 8 : 5, charged, IsRadiant);
             }
             else _rb.AddForce(dir * (charged ? 10f : 7f) + Vector3.up * 2.2f, ForceMode.VelocityChange);
             if (!charged) return;
             Snd.Play(Snd.QsFizzle, transform.position);
             if (_crackle != null) _crackle.Emit(4);
-            if (U.Rng.NextDouble() < 0.6)   // lightning zig-zag: a sharp turn mid-dash
+            if (!_onTrack && U.Rng.NextDouble() < 0.55)   // lightning zig-zag off-track: crisp evasive carve mid-dash
             {
-                float turn = U.Rand(55f, 95f) * (U.Rng.NextDouble() < 0.5 ? -1f : 1f);
+                float turn = U.Rand(48f, 82f) * (U.Rng.NextDouble() < 0.5 ? -1f : 1f);
                 _zigDir = Quaternion.Euler(0f, turn, 0f) * dir;
-                _zigAt = Time.time + U.Rand(0.18f, 0.3f);
+                _zigAt = Time.time + U.Rand(0.20f, 0.32f);
             }
         }
 
         void Zig(bool posed)
         {
             _zigAt = -1f;
-            if (posed || _rb == null) return;
+            if (posed || _rb == null || _onTrack) return;
             var v = _rb.linearVelocity;
             if (Cfg.QuicksilverRuns.Value)
             {
                 if (Time.time < _fleeUntil) return;
                 float s = Mathf.Max(0.3f, transform.lossyScale.x);
                 var pos = transform.position;
-                bool hasGnd = Physics.Raycast(pos + Vector3.up * (0.45f * s), Vector3.down, out var gndHit, 1.35f * s, U.GroundMask, QueryTriggerInteraction.Ignore);
+                bool hasGnd = Physics.Raycast(pos + Vector3.up * (0.45f * s), Vector3.down, out var gndHit, 1.45f * s, U.GroundMask, QueryTriggerInteraction.Ignore);
                 float baseY = hasGnd ? gndHit.point.y : pos.y - 0.50f * s;
-                var gndNormal = (hasGnd && gndHit.normal.y >= 0.74f) ? gndHit.normal : Vector3.up;
+                var gndNormal = (hasGnd && gndHit.normal.y >= 0.70f) ? gndHit.normal : Vector3.up;
                 var zDir = new Vector3(_zigDir.x, 0f, _zigDir.z);
                 if (zDir.sqrMagnitude < 1e-4f) return;
                 zDir.Normalize();
-                if (Look(pos, baseY, zDir, s, 9f, 2.1f, out _) != Ahead.Clear)
+                if (Look(pos, baseY, zDir, s, 9.5f, 2.1f, out _) != Ahead.Clear)
                 {
                     var ref1 = Vector3.Reflect(zDir, transform.right); ref1.y = 0f;
                     var ref2 = -zDir;
-                    if (ref1.sqrMagnitude > 1e-4f && Look(pos, baseY, ref1.normalized, s, 9f, 2.1f, out _) == Ahead.Clear)
+                    if (ref1.sqrMagnitude > 1e-4f && Look(pos, baseY, ref1.normalized, s, 9.5f, 2.1f, out _) == Ahead.Clear)
                         zDir = ref1.normalized;
-                    else if (Look(pos, baseY, ref2, s, 9f, 2.1f, out _) == Ahead.Clear)
+                    else if (Look(pos, baseY, ref2, s, 9.5f, 2.1f, out _) == Ahead.Clear)
                         zDir = ref2;
                     else
                         return;
                 }
                 var zigSlope = Vector3.ProjectOnPlane(zDir, gndNormal);
                 zigSlope = zigSlope.sqrMagnitude > 1e-4f ? zigSlope.normalized : zDir;
-                if (zigSlope.y > 0.2f) { zigSlope.y = 0.2f; zigSlope.Normalize(); }
-                var nv = zigSlope * 9f;
-                nv.y = Mathf.Min(nv.y, Mathf.Min(v.y, 0.2f));
+                if (zigSlope.y > 0.18f) { zigSlope.y = 0.18f; zigSlope.Normalize(); }
+                var nv = zigSlope * 10.5f;
+                nv.y = Mathf.Min(nv.y, Mathf.Min(v.y, 0.15f));
                 _rb.linearVelocity = nv;
-                _yaw = YawOf(zDir);
-                _boostUntil = Time.time + 0.4f;
+                _avoidDir = zDir;
+                _avoidUntil = Time.time + 0.35f;
+                _avoidLockUntil = Time.time + 0.25f;
+                _boostUntil = Time.time + 0.45f;
+                _trail.EmitBurst(pos + Vector3.up * (0.05f * s), zDir, s, 6, true, IsRadiant);
             }
             else _rb.linearVelocity = _zigDir * 9f + Vector3.up * Mathf.Max(v.y, 1.4f);
             if (_crackle != null) _crackle.Emit(5);
@@ -2359,10 +2746,10 @@ namespace ClassicSlimes
         Vacuumable _vac;
         CalmedByWaterSpray _calm;
         Rigidbody _rb;
-        bool _disguised, _debugged, _inBurst, _lastRadiant;
+        bool _disguised, _debugged, _inBurst, _lastRadiant, _spawnGrounded;
         float _nextDisguise, _disguiseUntil, _nextFlicker, _flickerEnd, _heldTime;
         float _nextBlink, _rubberAt = -1f, _calmUntil, _nextJitter, _nextWaterFx, _nextHeldFx;
-        int _blinkFrame = -10;
+        int _blinkFrame = -10, _swRefreshFrames;
         Vector3 _rubberPos;
         // caught + thrown -> panic
         float _fleeUntil, _nextFleeHop, _nextFleeBlink, _fleePendingAt = -1f;
@@ -2502,6 +2889,13 @@ namespace ClassicSlimes
             }
         }
 
+        void OnEnable()
+        {
+            _swRefreshFrames = 2;
+            _nextDisguise = Mathf.Max(_nextDisguise, Time.time + U.Rand(1.5f, 4.5f));
+            Behaviours.RefreshSquashWobble(gameObject, false);
+        }
+
         void Start()
         {
             All.Add(this);
@@ -2604,6 +2998,11 @@ namespace ClassicSlimes
 
         void Update()
         {
+            if (_swRefreshFrames > 0)
+            {
+                _swRefreshFrames--;
+                Behaviours.RefreshSquashWobble(gameObject, false);
+            }
             try { AnimateMask(); } catch { }
             if (_app != null && _app.Appearance != null && !DisguisePtrs.Contains(_app.Appearance.Pointer) && _app.Appearance != _own)
             {
@@ -2611,7 +3010,16 @@ namespace ClassicSlimes
                 _disguised = false;
             }
             if (_own == null && _app != null && !_disguised)
-                _own = _app.Appearance ?? SlimeFactory.Spec("Glitch")?.Def?.AppearancesDefault?[0];
+            {
+                _own = _app.Appearance;
+                if (_own == null)
+                {
+                    var spec = SlimeFactory.Spec("Glitch");
+                    var def = spec != null ? spec.Def : null;
+                    if (def != null && def.AppearancesDefault != null && def.AppearancesDefault.Length > 0)
+                        _own = def.AppearancesDefault[0];
+                }
+            }
             if (_app == null || _own == null) return;
             bool rad = IsRadiant;
             if (rad != _lastRadiant) { _lastRadiant = rad; SyncTrailPalette(rad); }
@@ -2648,13 +3056,18 @@ namespace ClassicSlimes
             _wasLaunched = launched;
             if ((_wasHeld || thrown) && Cfg.GlitchFlees.Value && _fleePendingAt < 0f) _fleePendingAt = now;
             _wasHeld = false;
+            if (!_spawnGrounded && _rb != null && !_rb.isKinematic)
+            {
+                _spawnGrounded = true;
+                EnsureGroundedOnSlope(Mathf.Max(0.3f, transform.lossyScale.x));
+            }
             if (_fleePendingAt >= 0f && now - _fleePendingAt > 0.25f && _rb != null && !_rb.isKinematic && U.Grounded(transform, Mathf.Max(0.3f, transform.lossyScale.x)))
                 StartFlee();
             if (now < _fleeUntil) { Flee(now); return; }
             if (_rubberAt > 0f && now > _rubberAt)   // lag: snaps back to where it blinked from
             {
                 _rubberAt = -1f;
-                if (!_disguised && !launched && _rb != null && !_rb.isKinematic) Jump(_rubberPos, false);
+                if (!_disguised && !launched && _rb != null && !_rb.isKinematic) Jump(_rubberPos, false, false);
             }
             if (!Cfg.GlitchDisguise.Value || DevNoDisguise) { if (_disguised) Reveal(false); }
             else if (calm) { if (_disguised) Reveal(true); }
@@ -2696,6 +3109,30 @@ namespace ClassicSlimes
             if (a == null || _app == null) return;
             try { _app.Appearance = a; _app.ApplyAppearance(); }
             catch (Exception e) { ClassicSlimesMod.Log.Warning("Glitch apply: " + e.Message); }
+            _swRefreshFrames = 2;
+            Behaviours.RefreshSquashWobble(gameObject, true);
+            if (_vac == null || (!_vac.IsHeld() && !_vac.IsLaunched()))
+                EnsureGroundedOnSlope(Mathf.Max(0.3f, transform.lossyScale.x));
+        }
+
+        /// <summary>Keeps disguised/settled Glitch slimes cleanly above sloped custom MeshCollider terrain without clipping.</summary>
+        void EnsureGroundedOnSlope(float s)
+        {
+            if (_rb == null || _rb.isKinematic) return;
+            var pos = transform.position;
+            if (!Physics.Raycast(pos + Vector3.up * (1.2f * s), Vector3.down, out var hit, 2.6f * s, U.GroundMask, QueryTriggerInteraction.Ignore))
+                return;
+            if (hit.normal.y < 0.55f || QuicksilverGlideHelpers.IsUnderwater(hit.point, 2.0f, 1.35f)) return;
+            float slopeComp = Mathf.Clamp((1f - hit.normal.y) * 0.35f * s, 0f, 0.22f * s);
+            float minCenterY = hit.point.y + 0.50f * s + slopeComp;
+            if (pos.y < minCenterY - 0.04f * s)
+            {
+                pos.y = minCenterY + 0.03f * s;
+                _rb.position = pos;
+                transform.position = pos;
+                var v = _rb.linearVelocity;
+                if (v.y < 0f) { v.y = 0f; _rb.linearVelocity = v; }
+            }
         }
 
         public void ForceDisguise() => Disguise();
@@ -2749,6 +3186,21 @@ namespace ClassicSlimes
             TriggerBurst(0.3f);
         }
 
+        static readonly float[] GlitchFleeAngles = { 0f, 42f, -42f, 82f, -82f, 125f, -125f };
+
+        static bool IsSafeFleeDir(Vector3 pos, Vector3 dir, float s)
+        {
+            if (Physics.Raycast(pos + Vector3.up * (0.45f * s), dir, out var wallHit, 2.4f * s, U.GroundMask, QueryTriggerInteraction.Ignore)
+                && wallHit.normal.y < 0.68f)
+                return false;
+            var aheadOrigin = pos + dir * (2.2f * s) + Vector3.up * (2.4f * s);
+            if (!Physics.Raycast(aheadOrigin, Vector3.down, out var gHit, 5.5f * s, U.GroundMask, QueryTriggerInteraction.Ignore))
+                return false;
+            if (gHit.normal.y < 0.58f || QuicksilverGlideHelpers.IsUnderwater(gHit.point, 2.4f, 1.65f))
+                return false;
+            return true;
+        }
+
         void Flee(float now)
         {
             if (_rb == null || _rb.isKinematic) return;
@@ -2760,23 +3212,38 @@ namespace ClassicSlimes
             float dist = away.magnitude;
             if (pl != null && dist > 32f && now > _fleeUntil - FleeTime + 1.5f) { _fleeUntil = now; return; }   // got away
             away = dist > 0.01f ? away / dist : Vector3.forward;
-            if (!U.Grounded(transform, s)) return;
+            if (!Physics.Raycast(pos + Vector3.up * (0.45f * s), Vector3.down, out var gndHit, 1.35f * s, U.GroundMask, QueryTriggerInteraction.Ignore))
+                return;
             if (now > _nextFleeBlink)
             {
                 _nextFleeBlink = now + U.Rand(1.2f, 2.2f);
                 var lift = Vector3.up * (0.5f * s);
-                if (U.GroundPointToward(pos, away, 4.5f * s, 8f * s, 40f, out var to) && !Physics.Linecast(pos + lift, to + lift, U.GroundMask, QueryTriggerInteraction.Ignore))
+                if (U.GroundPointToward(pos, away, 4.5f * s, 8f * s, 40f, out var to)
+                    && !QuicksilverGlideHelpers.IsUnderwater(to, 2.4f, 1.75f)
+                    && !Physics.Linecast(pos + lift, to + lift, U.GroundMask, QueryTriggerInteraction.Ignore))
                 {
                     Jump(to, true);
                     return;
                 }
             }
             if (now < _nextFleeHop) return;
-            _nextFleeHop = now + U.Rand(0.1f, 0.2f);
-            var dir = Quaternion.Euler(0f, U.Rand(-35f, 35f), 0f) * away;
-            if (Physics.Raycast(pos + Vector3.up * (0.4f * s), dir, 2.6f * s, U.GroundMask, QueryTriggerInteraction.Ignore))
-                dir = Quaternion.Euler(0f, U.Rng.NextDouble() < 0.5 ? -80f : 80f, 0f) * dir;   // wall ahead: veer off
-            _rb.linearVelocity = dir * FleeHop + Vector3.up * FleeLift;
+            _nextFleeHop = now + U.Rand(0.14f, 0.24f);
+            var baseDir = Quaternion.Euler(0f, U.Rand(-30f, 30f), 0f) * away;
+            var dir = baseDir;
+            bool picked = false;
+            for (int i = 0; i < GlitchFleeAngles.Length; i++)
+            {
+                var cand = Quaternion.Euler(0f, GlitchFleeAngles[i], 0f) * baseDir;
+                if (IsSafeFleeDir(pos, cand, s)) { dir = cand; picked = true; break; }
+            }
+            if (!picked) dir = Quaternion.Euler(0f, U.Rng.NextDouble() < 0.5 ? -80f : 80f, 0f) * baseDir;
+
+            var gndNrm = gndHit.normal.y >= 0.60f ? gndHit.normal : Vector3.up;
+            var slopeDir = Vector3.ProjectOnPlane(dir, gndNrm);
+            slopeDir = slopeDir.sqrMagnitude > 1e-4f ? slopeDir.normalized : dir;
+            // Project flee hop cleanly along uphill slopes so it clears terrain without clipping into hillsides
+            float hopVy = Mathf.Clamp(Mathf.Max(0f, slopeDir.y) * FleeHop + FleeLift, FleeLift, FleeLift + 2.4f);
+            _rb.linearVelocity = new Vector3(slopeDir.x * FleeHop, hopVy, slopeDir.z * FleeHop);
             _rb.MoveRotation(Quaternion.LookRotation(dir, Vector3.up));
             if (_pixels != null) _pixels.Emit(U.Rng.Next(2, 5));
             if (U.Rng.NextDouble() < 0.4) TriggerBurst(U.Rand(0.06f, 0.14f));
@@ -2811,6 +3278,7 @@ namespace ClassicSlimes
             for (int i = 0; i < 4; i++)
             {
                 if (!U.GroundPoint(from, 2f * s, 5f * s, out var to)) continue;
+                if (QuicksilverGlideHelpers.IsUnderwater(to, 2.4f, 1.75f)) continue;
                 if (Physics.Linecast(from + lift, to + lift, U.GroundMask, QueryTriggerInteraction.Ignore)) continue;
                 Jump(to, true);
                 if (U.Rng.NextDouble() < 0.3) { _rubberPos = from; _rubberAt = now + U.Rand(0.3f, 0.45f); }
@@ -2818,17 +3286,30 @@ namespace ClassicSlimes
             }
         }
 
-        void Jump(Vector3 to, bool big)
+        void Jump(Vector3 to, bool big, bool isGroundPoint = true)
         {
             float s = Mathf.Max(0.3f, transform.lossyScale.x);
             var from = transform.position;
+            // Re-sample exact MeshCollider surface at destination so both blink targets and rubber-band returns stay grounded without clipping or floating
+            float probeUp = isGroundPoint ? 1.5f * s : 1.0f * s;
+            float slopeComp = 0.06f;
+            if (Physics.Raycast(to + Vector3.up * probeUp, Vector3.down, out var gh, 3.6f * s, U.GroundMask, QueryTriggerInteraction.Ignore))
+            {
+                if (QuicksilverGlideHelpers.IsUnderwater(gh.point, 2.4f, 1.65f)) return;
+                slopeComp = 0.06f + Mathf.Clamp((1f - gh.normal.y) * 0.32f * s, 0f, 0.22f * s);
+                to = gh.point + Vector3.up * (0.5f * s + slopeComp);
+            }
+            else if (isGroundPoint)
+            {
+                if (QuicksilverGlideHelpers.IsUnderwater(to, 2.4f, 1.65f)) return;
+                to += Vector3.up * (0.5f * s + 0.06f);
+            }
             if (_burst != null) _burst.Emit(big ? 16 : 9);
             Fx.Play("FX Despawn", from + Vector3.up * (0.5f * s), big ? 0.45f : 0.3f);
             Snd.Play(Snd.GlitchSplit, from);
             Gfx.SetEmitting(_trail, false);
             Gfx.SetEmitting(_ribbon, false);
             Gfx.SetEmitting(_ribbon2, false);
-            to += Vector3.up * (0.5f * s + 0.05f);
             if (_rb != null) { _rb.position = to; if (!_rb.isKinematic) _rb.linearVelocity = Vector3.zero; }
             transform.position = to;
             _blinkFrame = Time.frameCount;
@@ -2843,7 +3324,9 @@ namespace ClassicSlimes
             var p = transform.position + Vector3.up * 0.5f;
             if (rad)
             {
-                var bigFx = Fx.Play("fxNewbuckExplosion_Large", p) ?? Fx.Play("fxNewbuckExplosion_Med", p) ?? Fx.Play("fxNewbuckExplosion_small", p);
+                var bigFx = Fx.Play("fxNewbuckExplosion_Large", p);
+                if (bigFx == null) bigFx = Fx.Play("fxNewbuckExplosion_Med", p);
+                if (bigFx == null) bigFx = Fx.Play("fxNewbuckExplosion_small", p);
                 if (bigFx == null) Fx.Play("fxNewbuckExplosion_small", p, 1.5f);
             }
             else Fx.Play("fxNewbuckExplosion_small", p);
@@ -2871,7 +3354,7 @@ namespace ClassicSlimes
                 var lookup = _app._boneLookup;
                 foreach (var st in a._structures)
                 {
-                    if (st?.Element?.Prefabs == null) continue;
+                    if (st == null || st.Element == null || st.Element.Prefabs == null) continue;
                     foreach (var o in st.Element.Prefabs)
                     {
                         if (o == null) continue;
@@ -2898,8 +3381,12 @@ namespace ClassicSlimes
                 var a = ap != null ? ap.Appearance : null;
                 if (a == null) continue;
                 if (rad && !RadiantLooks.IsRadiantAppearance(a) && sd != null)
-                    a = sd.RadiantBase ?? sd.RadiantLargo0 ?? a;
-                else if (!rad && RadiantLooks.IsRadiantAppearance(a) && sd?.AppearancesDefault != null && sd.AppearancesDefault.Length > 0)
+                {
+                    var rbApp = sd.RadiantBase;
+                    if (rbApp == null) rbApp = sd.RadiantLargo0;
+                    if (rbApp != null) a = rbApp;
+                }
+                else if (!rad && RadiantLooks.IsRadiantAppearance(a) && sd != null && sd.AppearancesDefault != null && sd.AppearancesDefault.Length > 0)
                     a = sd.AppearancesDefault[0];
                 if (a != null && !candidates.Contains(a)) candidates.Add(a);
             }
@@ -2911,7 +3398,8 @@ namespace ClassicSlimes
                     {
                         var d = CottonLibrary.Library.GetSlime(n);
                         if (d == null) continue;
-                        var app = rad ? (d.RadiantBase ?? d.AppearancesDefault?[0]) : d.AppearancesDefault?[0];
+                        var defApp = d.AppearancesDefault != null && d.AppearancesDefault.Length > 0 ? d.AppearancesDefault[0] : null;
+                        var app = rad ? (d.RadiantBase != null ? d.RadiantBase : defApp) : defApp;
                         if (app != null) candidates.Add(app);
                     }
                     catch { }

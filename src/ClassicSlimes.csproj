@@ -8,11 +8,14 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ImplicitUsings>disable</ImplicitUsings>
     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <DefaultItemExcludes>$(DefaultItemExcludes);obj\**;bin\**</DefaultItemExcludes>
     <DebugType>none</DebugType>
     <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
     <EnableDefaultEmbeddedResourceItems>false</EnableDefaultEmbeddedResourceItems>
     <SR2Dir Condition="'$(SR2Dir)'==''">D:\SteamLibrary\steamapps\common\Slime Rancher 2</SR2Dir>
-    <!-- Cotton to build against: the game's Mods\CottonLibrary.dll, or a CottonForge build (-p:CottonDll=...\CottonLibrary.dll) -->
+    <!-- Cotton to build against: the game's Mods\CottonLibrary.dll (or Mods\Disabled fallback), or an explicit -p:CottonDll=... -->
+    <CottonDll Condition="'$(CottonDll)'=='' and Exists('$(SR2Dir)\Mods\CottonLibrary.dll')">$(SR2Dir)\Mods\CottonLibrary.dll</CottonDll>
+    <CottonDll Condition="'$(CottonDll)'=='' and Exists('$(SR2Dir)\Mods\Disabled\CottonLibrary.dll')">$(SR2Dir)\Mods\Disabled\CottonLibrary.dll</CottonDll>
     <CottonDll Condition="'$(CottonDll)'==''">$(SR2Dir)\Mods\CottonLibrary.dll</CottonDll>
     <NoWarn>CS0618;CS8632;CS0649;CS0169;CS0414</NoWarn>
   </PropertyGroup>

@@ -565,11 +565,7 @@ namespace ClassicSlimes
 
         static bool BrokenFxMat(Material m)
         {
-            if (m == null) return true;
-            var sh = m.shader;
-            if (sh == null || !sh.isSupported) return true;
-            string sn = sh.name ?? "";
-            if (sn.Contains("InternalError") || sn.Contains("Error") || sn.Contains("Hidden/")) return true;
+            if (!Fx.HealthyMaterial(m)) return true;
             bool anyTexProp = false, anyValidTex = false;
             foreach (var p in new[] { "_MainTex", "_BaseColorMap", "_UnlitColorMap", "_MainTexture", "_Tex" })
             {
@@ -584,24 +580,32 @@ namespace ClassicSlimes
         static void ScrubFxObject(GameObject root)
         {
             if (root == null) return;
-            var fallback = PhaseSparkMat;
+            Fx.Sanitize(root);
             foreach (var r in root.GetComponentsInChildren<Renderer>(true))
             {
                 if (r == null) continue;
                 var psr = r.TryCast<ParticleSystemRenderer>();
                 if (psr != null && psr.trailMaterial != null && BrokenFxMat(psr.trailMaterial))
-                    psr.trailMaterial = fallback;
+                    psr.trailMaterial = null;
                 var mats = r.sharedMaterials;
-                if (mats == null || mats.Length == 0) { r.enabled = false; continue; }
-                bool changed = false, ok = true;
+                if (mats == null || mats.Length == 0)
+                {
+                    r.enabled = false;
+                    var ps0 = r.GetComponent<ParticleSystem>();
+                    if (ps0 != null) ps0.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear);
+                    continue;
+                }
+                bool anyBroken = false;
                 for (int i = 0; i < mats.Length; i++)
                 {
-                    if (!BrokenFxMat(mats[i])) continue;
-                    if (fallback != null) { mats[i] = fallback; changed = true; }
-                    else ok = false;
+                    if (BrokenFxMat(mats[i])) { anyBroken = true; break; }
                 }
-                if (!ok) r.enabled = false;
-                else if (changed) r.sharedMaterials = mats;
+                if (anyBroken)
+                {
+                    r.enabled = false;
+                    var ps = r.GetComponent<ParticleSystem>();
+                    if (ps != null) ps.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear);
+                }
             }
         }
 

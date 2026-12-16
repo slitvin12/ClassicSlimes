@@ -107,6 +107,7 @@ namespace ClassicSlimes
                 }
                 m = new Mesh();
                 m.name = name;
+                if (nv > 65000) m.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
                 m.vertices = v;
                 if (nrm != null) m.normals = nrm;
                 if (uv != null) m.uv = uv;

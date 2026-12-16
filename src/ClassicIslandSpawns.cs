@@ -1,0 +1,1418 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using HarmonyLib;
+using Il2Cpp;
+using Il2CppMonomiPark.SlimeRancher;
+using Il2CppMonomiPark.SlimeRancher.Persist;
+using Il2CppMonomiPark.SlimeRancher.Regions;
+using Il2CppMonomiPark.SlimeRancher.Slime;
+using Il2CppMonomiPark.SlimeRancher.Slime.SquashWobble;
+using UnityEngine;
+using Object = UnityEngine.Object;
+
+namespace ClassicSlimes
+{
+    /// <summary>
+    /// Manages Classic Island's lively 5-biome Classic Slime ecosystem, zero-fallthrough valley &amp; Quicksilver track
+    /// containment, loose wild plort hygiene, Quicksilver boost gates, and 100% save-clean PreGameSaving cleanup.
+    /// Wild food spawning &amp; regrowth is delegated cleanly to <see cref="ClassicIslandGroves"/>.
+    /// </summary>
+    public static class ClassicIslandSpawns
+    {
+        sealed class TrackedActor
+        {
+            public GameObject Go;
+            public IntPtr Ptr;
+            public string Tag; // e.g. "Rad", "Quantum", "Mosaic", "Quicksilver", "Glitch"
+            public Vector3 HomePos;
+            public float SoftLeash;
+            public float HardLeash;
+            public Vector2 LastCheckXZ;
+            public float StuckSeconds;
+            public bool Hibernated;
+        }
+
+        sealed class GateNode
+        {
+            public string Name;
+            public Vector3 Pos;
+            public Vector3 Forward;
+            public float PlayerCooldownUntil;
+            public readonly Dictionary<IntPtr, float> SlimeCooldown = new();
+        }
+
+        struct PlortCandidate
+        {
+            public GameObject Go;
+            public IntPtr Ptr;
+            public float SeenAt;
+            public float DistSqToPlayer;
+        }
+
+        const float SectorWakeRadius = 165f;
+        const float SectorSleepRadius = 185f;
+        const float QuicksilverSoftTrackDist = 7.5f;
+        const float QuicksilverHardTrackDist = 16.0f;
+        const float QuicksilverHardTrackVert = 5.0f;
+        const int MaxWildPlorts = 35;
+
+        static readonly List<TrackedActor> _actors = new();
+        static readonly HashSet<IntPtr> _actorPtrs = new();
+        static readonly List<GateNode> _gates = new();
+        static readonly Dictionary<IntPtr, float> _plortFirstSeen = new();
+        static readonly List<PlortCandidate> _plortScanBuf = new();
+        static readonly HashSet<IntPtr> _alivePlortPtrs = new();
+        static readonly List<IntPtr> _pruneKeysBuf = new();
+
+        static float _nextMaintain;
+        static float _nextContain;
+        static float _lastContainTime;
+        static float _nextGateCheck;
+        static float _nextHibernateCheck;
+        static bool _populatedOnce;
+        static int _rescueCount;
+        static int _qsRescueCount;
+        static int _lastWildPlortCount;
+        static int _plortsTrimmed;
+        static int _lastSaveCleanFrame = -1;
+
+        public static void RegisterGate(Vector3 worldPos, Vector3 forward, string name)
+        {
+            var f = forward;
+            f.y = 0f;
+            if (f.sqrMagnitude < 1e-4f) f = Vector3.forward;
+            _gates.Add(new GateNode { Name = name, Pos = worldPos, Forward = f.normalized });
+        }
+
+        public static void ClearAll()
+        {
+            DestroyTrackedWildActors(false);
+            _gates.Clear();
+            _plortFirstSeen.Clear();
+            _plortScanBuf.Clear();
+            _alivePlortPtrs.Clear();
+            _populatedOnce = false;
+            _nextMaintain = 0f;
+            _nextContain = 0f;
+            _lastContainTime = 0f;
+            _nextGateCheck = 0f;
+            _nextHibernateCheck = 0f;
+            _rescueCount = 0;
+            _qsRescueCount = 0;
+            _lastWildPlortCount = 0;
+            _plortsTrimmed = 0;
+            _lastSaveCleanFrame = -1;
+        }
+
+        /// <summary>Respawns wild island slimes &amp; grove foods while preserving all registered Quicksilver boost gates.</summary>
+        public static void RespawnWildActorsOnly()
+        {
+            DestroyTrackedWildActors(false);
+            for (int i = 0; i < _gates.Count; i++)
+                _gates[i].SlimeCooldown.Clear();
+            _plortFirstSeen.Clear();
+            _nextMaintain = 0f;
+            _nextContain = 0f;
+            _lastContainTime = 0f;
+            _nextHibernateCheck = 0f;
+            _rescueCount = 0;
+            _qsRescueCount = 0;
+            ClassicIslandGroves.RespawnAll();
+            MaintainSlimes();
+            _populatedOnce = true;
+            var p = U.Player;
+            if (p != null) UpdateHibernationImmediate(p.transform.position);
+        }
+
+        public static void TrackWildActor(GameObject go, string tag)
+        {
+            if (go == null || !_actorPtrs.Add(go.Pointer)) return;
+            PrepareIslandActor(go);
+            Vector3 pos = go.transform.position;
+            Vector3 homePos = pos;
+            bool isQs = string.Equals(tag, "Quicksilver", StringComparison.OrdinalIgnoreCase);
+            if (isQs && TryProjectOntoTrack(pos, out var trackPt, out _, out _, out _))
+                homePos = trackPt;
+
+            ComputeLeashRadii(tag, out float softLeash, out float hardLeash);
+            _actors.Add(new TrackedActor
+            {
+                Go = go,
+                Ptr = go.Pointer,
+                Tag = tag,
+                HomePos = homePos,
+                SoftLeash = softLeash,
+                HardLeash = hardLeash,
+                LastCheckXZ = new Vector2(pos.x, pos.z),
+                StuckSeconds = 0f,
+                Hibernated = false,
+            });
+        }
+
+        static void ComputeLeashRadii(string tag, out float softLeash, out float hardLeash)
+        {
+            bool xl = ClassicIsland.WorldRadius >= 200f;
+            float baseR = xl ? 32f : 18f;
+            if (!string.IsNullOrEmpty(tag))
+            {
+                string key = tag.ToLowerInvariant();
+                for (int i = 0; i < ClassicIsland.Biomes.Length; i++)
+                {
+                    var b = ClassicIsland.Biomes[i];
+                    if (b != null && string.Equals(b.Key, key, StringComparison.OrdinalIgnoreCase))
+                    {
+                        baseR = b.Radius;
+                        break;
+                    }
+                }
+            }
+            if (xl)
+            {
+                softLeash = Mathf.Clamp(baseR * 0.90f, 24f, 38f);
+                hardLeash = Mathf.Clamp(baseR + 18f, 44f, 60f);
+            }
+            else
+            {
+                softLeash = Mathf.Clamp(baseR * 0.95f, 16f, 22f);
+                hardLeash = Mathf.Clamp(baseR + 12f, 28f, 36f);
+            }
+        }
+
+        static void PrepareIslandActor(GameObject go)
+        {
+            if (go == null) return;
+            try
+            {
+                var rm = go.GetComponent<RegionMember>();
+                if (rm != null) rm.CanHibernate = false;
+            }
+            catch { }
+            RefreshSquashWobbleRenderers(go);
+        }
+
+        static void RestoreNativeHibernation(GameObject go)
+        {
+            if (go == null) return;
+            bool woke = false;
+            try
+            {
+                var rm = go.GetComponent<RegionMember>();
+                if (rm != null)
+                {
+                    if (rm._hibernating)
+                    {
+                        rm.Unhibernate();
+                        woke = true;
+                    }
+                    rm.CanHibernate = true;
+                }
+            }
+            catch { }
+            if (woke) RefreshSquashWobbleRenderers(go);
+        }
+
+        internal static void PrepareFoodActor(GameObject go)
+        {
+            if (go == null) return;
+            try
+            {
+                // Remove any stray Joint components that could pin a freshly spawned produce item
+                foreach (var j in go.GetComponentsInChildren<Joint>(true))
+                    if (j != null) Object.Destroy(j);
+            }
+            catch { }
+            try
+            {
+                var rc = go.GetComponent<ResourceCycle>();
+                if (rc != null && rc.GetState() != ResourceCycle.State.EDIBLE)
+                    rc.MakeEdible();
+            }
+            catch { }
+            try
+            {
+                var rb = go.GetComponent<Rigidbody>();
+                if (rb != null)
+                {
+                    rb.isKinematic = false;
+                    rb.useGravity = true;
+                    rb.detectCollisions = true;
+                    rb.linearVelocity = Vector3.zero;
+                    rb.angularVelocity = Vector3.zero;
+                }
+            }
+            catch { }
+            try
+            {
+                var vac = go.GetComponent<Vacuumable>();
+                if (vac != null)
+                {
+                    vac.enabled = true;
+                    if (vac.IsHeld()) vac.SetHeld(false);
+                }
+            }
+            catch { }
+            try
+            {
+                foreach (var c in go.GetComponentsInChildren<Collider>(true))
+                {
+                    if (c == null) continue;
+                    if (!c.isTrigger) c.enabled = true;
+                }
+            }
+            catch { }
+        }
+
+        // ------------------------------------------------------------------ population, sector hibernation & maintenance
+
+        public static void EnsurePopulated(bool immediate)
+        {
+            if (!ClassicIsland.Built) return;
+            if (immediate)
+            {
+                _nextMaintain = 0f;
+                _nextHibernateCheck = 0f;
+            }
+            MaintainSlimes();
+            ClassicIslandGroves.EnsurePopulated(immediate);
+            _populatedOnce = true;
+            var p = U.Player;
+            if (p != null) UpdateHibernationImmediate(p.transform.position);
+        }
+
+        public static void UpdateHibernationImmediate(Vector3 refPos)
+        {
+            _nextHibernateCheck = Time.time + 0.5f;
+            UpdateSectorHibernation(refPos, ClassicIsland.IsOnIsland(refPos));
+        }
+
+        static void SetActorHibernated(TrackedActor a, bool sleep)
+        {
+            if (a == null || a.Go == null || a.Hibernated == sleep) return;
+            ClearTrails(a.Go);
+            bool usedNative = false;
+            try
+            {
+                var rm = a.Go.GetComponent<RegionMember>();
+                if (rm != null)
+                {
+                    if (sleep)
+                    {
+                        rm.CanHibernate = true;
+                        rm.Hibernate();
+                        rm.CanHibernate = false;
+                        usedNative = rm._hibernating;
+                    }
+                    else
+                    {
+                        rm.CanHibernate = false;
+                        rm.Unhibernate();
+                        usedNative = !rm._hibernating;
+                    }
+                }
+            }
+            catch { }
+            if (!usedNative)
+            {
+                try { a.Go.SetActive(!sleep); } catch { }
+            }
+            a.Hibernated = sleep;
+            if (!sleep && a.Go != null)
+            {
+                RefreshSquashWobbleRenderers(a.Go);
+                var p = a.Go.transform.position;
+                a.LastCheckXZ = new Vector2(p.x, p.z);
+                a.StuckSeconds = 0f;
+            }
+        }
+
+        static void UpdateSectorHibernation(Vector3 playerPos, bool playerHere)
+        {
+            float wake2 = SectorWakeRadius * SectorWakeRadius;
+            float sleep2 = SectorSleepRadius * SectorSleepRadius;
+
+            for (int i = _actors.Count - 1; i >= 0; i--)
+            {
+                var a = _actors[i];
+                if (a.Go == null)
+                {
+                    _actorPtrs.Remove(a.Ptr);
+                    _actors.RemoveAt(i);
+                    continue;
+                }
+
+                var pos = a.Go.transform.position;
+
+                // CRITICAL (B-02): If Beatrix carried a wild island slime/food off-island (e.g. through Return Portal to her
+                // Conservatory ranch), IMMEDIATELY release it from island tracking & restore vanilla hibernation so it is
+                // NEVER frozen on her ranch and NEVER deleted on autosave!
+                if (!ClassicIsland.IsOnIsland(pos))
+                {
+                    if (a.Hibernated) SetActorHibernated(a, false);
+                    RestoreNativeHibernation(a.Go);
+                    _actorPtrs.Remove(a.Ptr);
+                    _actors.RemoveAt(i);
+                    continue;
+                }
+
+                bool isFood = a.Tag != null && a.Tag.StartsWith("food:", StringComparison.Ordinal);
+                if (isFood) continue;
+
+                if (!a.Hibernated && IsPlayerControlledVac(a.Go))
+                    continue;
+
+                float dx = pos.x - playerPos.x;
+                float dz = pos.z - playerPos.z;
+                float d2 = dx * dx + dz * dz;
+
+                if (!playerHere || d2 > sleep2)
+                    SetActorHibernated(a, true);
+                else if (d2 <= wake2)
+                    SetActorHibernated(a, false);
+            }
+        }
+
+        public static void Tick()
+        {
+            if (!ClassicIsland.Built) return;
+            var player = U.Player;
+            bool playerHere = player != null && ClassicIsland.IsOnIsland(player.transform.position);
+
+            if (Time.time >= _nextHibernateCheck && player != null)
+            {
+                _nextHibernateCheck = Time.time + 0.5f;
+                UpdateSectorHibernation(player.transform.position, playerHere);
+            }
+
+            if (Time.time >= _nextGateCheck)
+            {
+                _nextGateCheck = Time.time + 0.08f;
+                if (playerHere) UpdateQuicksilverGates();
+            }
+
+            // Frame-deduped in ClassicIslandGroves (safe if also ticked from ClassicIsland.Tick)
+            ClassicIslandGroves.Tick();
+
+            if (!playerHere) return;
+
+            if (Time.time >= _nextContain)
+            {
+                _nextContain = Time.time + 0.25f;
+                ContainWildActors();
+            }
+
+            if (Time.time >= _nextMaintain)
+            {
+                _nextMaintain = Time.time + 10f;
+                PruneDeadOrCaptured();
+                PruneGateCooldowns();
+                MaintainSlimes();
+                MaintainIslandEcosystemHygiene();
+            }
+        }
+
+        static void ClearTrails(GameObject go)
+        {
+            if (go == null) return;
+            try
+            {
+                foreach (var tr in go.GetComponentsInChildren<TrailRenderer>(true))
+                    if (tr != null) tr.Clear();
+            }
+            catch { }
+        }
+
+        static bool IsPlayerControlledVac(GameObject go)
+        {
+            if (go == null) return false;
+            try
+            {
+                var vac = go.GetComponent<Vacuumable>();
+                if (vac != null && (vac.IsHeld() || vac.IsCaptive() || vac.IsLaunched() || vac.Pending))
+                    return true;
+            }
+            catch { }
+            return false;
+        }
+
+        static bool TryProjectOntoTrack(Vector3 worldPos, out Vector3 segPoint, out Vector3 tangent, out float horizDist, out float vertDelta)
+        {
+            segPoint = worldPos;
+            tangent = Vector3.forward;
+            horizDist = float.MaxValue;
+            vertDelta = 0f;
+            var pts = ClassicIsland.QuicksilverTrackWaypoints;
+            int n = pts != null ? pts.Length : 0;
+            if (!ClassicIsland.Built || n < 3) return false;
+
+            float bestD2 = float.MaxValue;
+            int bestIdx = -1;
+            float bestT = 0f;
+            Vector3 bestPt = worldPos;
+
+            for (int i = 0; i < n; i++)
+            {
+                Vector3 a = pts[i];
+                Vector3 b = pts[(i + 1) % n];
+                float abx = b.x - a.x, abz = b.z - a.z;
+                float abLen2 = abx * abx + abz * abz;
+                float t = abLen2 > 1e-4f
+                    ? Mathf.Clamp01(((worldPos.x - a.x) * abx + (worldPos.z - a.z) * abz) / abLen2)
+                    : 0f;
+                float px = a.x + abx * t;
+                float pz = a.z + abz * t;
+                float dx = worldPos.x - px;
+                float dz = worldPos.z - pz;
+                float d2 = dx * dx + dz * dz;
+                if (d2 < bestD2)
+                {
+                    bestD2 = d2;
+                    bestIdx = i;
+                    bestT = t;
+                    bestPt = new Vector3(px, Mathf.Lerp(a.y, b.y, t), pz);
+                }
+            }
+            if (bestIdx < 0) return false;
+
+            segPoint = bestPt;
+            horizDist = Mathf.Sqrt(bestD2);
+            vertDelta = worldPos.y - bestPt.y;
+
+            var tans = ClassicIsland.QuicksilverTrackTangents;
+            if (tans != null && tans.Length == n)
+            {
+                Vector3 t0 = tans[bestIdx];
+                Vector3 t1 = tans[(bestIdx + 1) % n];
+                Vector3 blend = Vector3.Lerp(t0, t1, bestT);
+                blend.y = 0f;
+                if (blend.sqrMagnitude > 1e-4f)
+                {
+                    tangent = blend.normalized;
+                    return true;
+                }
+            }
+            Vector3 seg = pts[(bestIdx + 1) % n] - pts[bestIdx];
+            seg.y = 0f;
+            tangent = seg.sqrMagnitude > 1e-4f ? seg.normalized : Vector3.forward;
+            return true;
+        }
+
+        static Vector3 GetSafeGroundedPos(Vector3 targetWorld, float lift = 0.45f)
+        {
+            var origin = ClassicIsland.IslandOrigin;
+            Vector3 localXZ = new Vector3(targetWorld.x - origin.x, 0f, targetWorld.z - origin.z);
+            if (ClassicIsland.SampleIslandGround(localXZ, out var hit, out _) && hit.y > origin.y + 1.5f)
+                return hit + Vector3.up * lift;
+            return targetWorld + Vector3.up * lift;
+        }
+
+        static void SnapActorTo(GameObject go, Vector3 safePos, Vector3 newVel)
+        {
+            if (go == null) return;
+            var rb = go.GetComponent<Rigidbody>();
+            if (rb != null)
+            {
+                rb.position = safePos;
+                if (!rb.isKinematic)
+                {
+                    rb.linearVelocity = newVel;
+                    rb.angularVelocity = Vector3.zero;
+                }
+            }
+            go.transform.position = safePos;
+            ClearTrails(go);
+        }
+
+        static int CountIslandRadiants()
+        {
+            int n = 0;
+            for (int i = 0; i < _actors.Count; i++)
+            {
+                var a = _actors[i];
+                if (a.Go == null) continue;
+                try
+                {
+                    var sr = a.Go.GetComponent<SlimeRadiant>();
+                    if (sr != null && sr.IsRadiant) n++;
+                }
+                catch { }
+            }
+            return n;
+        }
+
+        /// <summary>
+        /// Fast (4 Hz) zero-fallthrough, Quicksilver circuit deck, and biome valley/terrace containment so wild island
+        /// slimes stay comfortably in their natural habitats with 0 Slime Sea KillOnTrigger deaths, 0 outer-hill track
+        /// strays, and 0 cliff-wall stuck loops.
+        /// </summary>
+        static void ContainWildActors()
+        {
+            float now = Time.time;
+            float dt = _lastContainTime > 0f ? Mathf.Clamp(now - _lastContainTime, 0.05f, 1.0f) : 0.25f;
+            _lastContainTime = now;
+
+            var origin = ClassicIsland.IslandOrigin;
+            float islandR = Mathf.Max(95f, ClassicIsland.WorldRadius);
+            float shoreHardR = Mathf.Max(82f, islandR - 12f);
+            float shoreSoftR = Mathf.Max(75f, islandR - 22f);
+            float shoreHardR2 = shoreHardR * shoreHardR;
+            float shoreSoftR2 = shoreSoftR * shoreSoftR;
+
+            for (int i = _actors.Count - 1; i >= 0; i--)
+            {
+                var a = _actors[i];
+                if (a.Go == null || a.Hibernated) continue;
+                if (IsPlayerControlledVac(a.Go))
+                {
+                    a.StuckSeconds = 0f;
+                    continue;
+                }
+
+                bool isFood = a.Tag != null && a.Tag.StartsWith("food:", StringComparison.Ordinal);
+                var pos = a.Go.transform.position;
+                float dx = pos.x - origin.x;
+                float dz = pos.z - origin.z;
+                float localY = pos.y - origin.y;
+                float r2 = dx * dx + dz * dz;
+
+                bool hasGround = ClassicIsland.SampleIslandGround(new Vector3(dx, 0f, dz), out var gHit, out var gNrm);
+                bool fellBelowGround = hasGround && pos.y < gHit.y - 1.25f;
+                float minY = isFood ? 0.85f : 1.85f;
+                bool seaOrEdge = !hasGround || localY < minY || r2 > shoreHardR2;
+
+                if (isFood)
+                {
+                    if (seaOrEdge || fellBelowGround)
+                    {
+                        Vector3 safeFood = GetSafeGroundedPos(a.HomePos, 0.40f);
+                        SnapActorTo(a.Go, safeFood, Vector3.zero);
+                        _rescueCount++;
+                    }
+                    continue;
+                }
+
+                // 1. Quicksilver wild slimes: bind HomePos to nearest QuicksilverTrackWaypoints segment & keep on the 10 m deck!
+                if (string.Equals(a.Tag, "Quicksilver", StringComparison.OrdinalIgnoreCase))
+                {
+                    bool hasTrack = TryProjectOntoTrack(pos, out var segPt, out var segTan, out float hDist, out float vDelta);
+                    if (hasTrack) a.HomePos = segPt;
+
+                    bool trackStrayHard = hasTrack && (hDist > QuicksilverHardTrackDist || Mathf.Abs(vDelta) > QuicksilverHardTrackVert);
+                    if (seaOrEdge || fellBelowGround || trackStrayHard)
+                    {
+                        Vector3 safeDeck = GetSafeGroundedPos(hasTrack ? segPt : a.HomePos, 0.45f);
+                        Vector3 resumeVel = hasTrack ? segTan * 7.5f : Vector3.zero;
+                        SnapActorTo(a.Go, safeDeck, resumeVel);
+                        a.StuckSeconds = 0f;
+                        a.LastCheckXZ = new Vector2(safeDeck.x, safeDeck.z);
+                        _rescueCount++;
+                        _qsRescueCount++;
+                        continue;
+                    }
+
+                    if (hasTrack && hDist > QuicksilverSoftTrackDist)
+                    {
+                        var rb = a.Go.GetComponent<Rigidbody>();
+                        if (rb != null && !rb.isKinematic)
+                        {
+                            Vector3 toDeck = segPt - pos;
+                            toDeck.y = 0f;
+                            if (toDeck.sqrMagnitude > 0.25f)
+                            {
+                                toDeck.Normalize();
+                                float frac = Mathf.InverseLerp(QuicksilverSoftTrackDist, QuicksilverHardTrackDist, hDist);
+                                Vector3 steerDir = (toDeck * Mathf.Lerp(0.45f, 0.85f, frac) + segTan * Mathf.Lerp(0.75f, 0.35f, frac)).normalized;
+                                float curSpd = new Vector2(rb.linearVelocity.x, rb.linearVelocity.z).magnitude;
+                                float wantSpd = Mathf.Clamp(Mathf.Max(curSpd, 10.5f), 8.5f, 16.5f);
+                                float vy = Mathf.Clamp(rb.linearVelocity.y, -4.0f, 0.35f);
+                                Vector3 targetVel = steerDir * wantSpd + Vector3.up * vy;
+                                rb.linearVelocity = Vector3.Lerp(rb.linearVelocity, targetVel, Mathf.Lerp(0.28f, 0.65f, frac));
+                            }
+                        }
+                    }
+
+                    a.LastCheckXZ = new Vector2(pos.x, pos.z);
+                    a.StuckSeconds = 0f;
+                    continue;
+                }
+
+                // 2. Non-Quicksilver wild slimes (Rad, Quantum, Mosaic, Glitch): valley/terrace & anti-cliff-stuck containment
+                var posXZ = new Vector2(pos.x, pos.z);
+                float homeDist = Vector2.Distance(posXZ, new Vector2(a.HomePos.x, a.HomePos.z));
+                float homeDy = pos.y - a.HomePos.y;
+                float softLeash = a.SoftLeash > 1f ? a.SoftLeash : (islandR >= 200f ? 32f : 18f);
+                float hardLeash = a.HardLeash > 1f ? a.HardLeash : (islandR >= 200f ? 52f : 32f);
+
+                bool droppedOffTerrace = Mathf.Abs(homeDy) > 15f && homeDist > 22f;
+                if (seaOrEdge || fellBelowGround || homeDist > hardLeash || droppedOffTerrace)
+                {
+                    Vector3 safePos = GetSafeGroundedPos(a.HomePos, 0.45f);
+                    SnapActorTo(a.Go, safePos, Vector3.zero);
+                    a.StuckSeconds = 0f;
+                    a.LastCheckXZ = new Vector2(safePos.x, safePos.z);
+                    _rescueCount++;
+                    continue;
+                }
+
+                bool nearShore = localY < 3.0f || r2 > shoreSoftR2;
+                bool strayBiome = homeDist > softLeash;
+                bool onSteepCliff = hasGround && gNrm.y < 0.64f && Mathf.Abs(pos.y - gHit.y) < 1.8f;
+
+                if (nearShore || strayBiome || onSteepCliff)
+                {
+                    float moved = Vector2.Distance(posXZ, a.LastCheckXZ);
+                    if (moved < 0.32f) a.StuckSeconds += dt;
+                    else a.StuckSeconds = Mathf.Max(0f, a.StuckSeconds - dt * 1.5f);
+
+                    // Break cliff-wall / rock-crevice stuck loops cleanly
+                    if (a.StuckSeconds >= 3.5f)
+                    {
+                        Vector3 safePos = GetSafeGroundedPos(a.HomePos, 0.45f);
+                        SnapActorTo(a.Go, safePos, Vector3.zero);
+                        a.StuckSeconds = 0f;
+                        a.LastCheckXZ = new Vector2(safePos.x, safePos.z);
+                        _rescueCount++;
+                        continue;
+                    }
+
+                    var rb = a.Go.GetComponent<Rigidbody>();
+                    if (rb != null && !rb.isKinematic)
+                    {
+                        Vector3 toHome = a.HomePos - pos;
+                        toHome.y = 0f;
+                        if (toHome.sqrMagnitude > 0.25f)
+                        {
+                            toHome.Normalize();
+                            Vector3 steer = toHome;
+                            if (onSteepCliff)
+                            {
+                                var downhill = new Vector3(gNrm.x, 0f, gNrm.z);
+                                if (downhill.sqrMagnitude > 1e-4f)
+                                {
+                                    downhill.Normalize();
+                                    // Avoid pushing straight into a sheer uphill cliff wall: skirt around along contour instead
+                                    if (Vector3.Dot(toHome, downhill) < -0.25f)
+                                    {
+                                        var tanL = new Vector3(-downhill.z, 0f, downhill.x);
+                                        var contour = Vector3.Dot(tanL, toHome) >= 0f ? tanL : -tanL;
+                                        steer = (contour * 0.72f + downhill * 0.28f).normalized;
+                                    }
+                                    else
+                                    {
+                                        steer = (toHome * 0.65f + downhill * 0.35f).normalized;
+                                    }
+                                }
+                            }
+                            float speed = nearShore ? 6.0f : (onSteepCliff ? 4.2f : 3.6f);
+                            var targetVel = steer * speed + Vector3.up * Mathf.Clamp(rb.linearVelocity.y, -2.5f, 1.5f);
+                            rb.linearVelocity = Vector3.Lerp(rb.linearVelocity, targetVel, nearShore ? 0.65f : 0.38f);
+                        }
+                    }
+                }
+                else
+                {
+                    a.StuckSeconds = Mathf.Max(0f, a.StuckSeconds - dt * 2f);
+                }
+
+                a.LastCheckXZ = posXZ;
+            }
+        }
+
+        static void PruneDeadOrCaptured()
+        {
+            for (int i = _actors.Count - 1; i >= 0; i--)
+            {
+                var a = _actors[i];
+                if (a.Go == null)
+                {
+                    _actorPtrs.Remove(a.Ptr);
+                    _actors.RemoveAt(i);
+                    continue;
+                }
+                if (a.Hibernated)
+                {
+                    if (!ClassicIsland.IsOnIsland(a.Go.transform.position))
+                    {
+                        SetActorHibernated(a, false);
+                        RestoreNativeHibernation(a.Go);
+                        _actorPtrs.Remove(a.Ptr);
+                        _actors.RemoveAt(i);
+                    }
+                    continue;
+                }
+                // If Beatrix vacuumed/held it or carried it off the island, release from wild island tracking!
+                bool held = false;
+                try
+                {
+                    var vac = a.Go.GetComponent<Vacuumable>();
+                    held = vac != null && (vac.IsHeld() || vac.IsCaptive());
+                }
+                catch { }
+                if (held || !ClassicIsland.IsOnIsland(a.Go.transform.position))
+                {
+                    RestoreNativeHibernation(a.Go);
+                    _actorPtrs.Remove(a.Ptr);
+                    _actors.RemoveAt(i);
+                    continue;
+                }
+                // Gentle rescue if a wild slime slipped off a cliff into the Slime Sea
+                if (a.Go.transform.position.y < ClassicIsland.IslandOrigin.y + 1.2f)
+                {
+                    Vector3 safePos = GetSafeGroundedPos(a.HomePos, 0.55f);
+                    SnapActorTo(a.Go, safePos, Vector3.zero);
+                    _rescueCount++;
+                }
+            }
+        }
+
+        static void PruneGateCooldowns()
+        {
+            float now = Time.time;
+            for (int g = 0; g < _gates.Count; g++)
+            {
+                var cdMap = _gates[g].SlimeCooldown;
+                if (cdMap.Count == 0) continue;
+                _pruneKeysBuf.Clear();
+                foreach (var kv in cdMap)
+                    if (now >= kv.Value || !_actorPtrs.Contains(kv.Key))
+                        _pruneKeysBuf.Add(kv.Key);
+                for (int k = 0; k < _pruneKeysBuf.Count; k++)
+                    cdMap.Remove(_pruneKeysBuf[k]);
+            }
+        }
+
+        static int CountTag(string tag)
+        {
+            int n = 0;
+            for (int i = 0; i < _actors.Count; i++)
+            {
+                var a = _actors[i];
+                if (a.Go != null && string.Equals(a.Tag, tag, StringComparison.OrdinalIgnoreCase)) n++;
+            }
+            return n;
+        }
+
+        static void MaintainSlimes()
+        {
+            if (!CoopCompat.IsSpawnAuthority(ClassicIsland.IslandOrigin)) return;
+
+            bool xl = ClassicIsland.WorldRadius >= 200f || ClassicIsland.ManifestSlimeClusters.Count >= 15;
+            var targets = new (string Slime, string Biome, int Target)[]
+            {
+                ("Rad", "rad", xl ? 10 : 5),
+                ("Quantum", "quantum", xl ? 10 : 5),
+                ("Mosaic", "mosaic", xl ? 10 : 5),
+                ("Quicksilver", "quicksilver", xl ? 12 : 6),
+                ("Glitch", "glitch", xl ? 10 : 5),
+            };
+
+            const int MaxIslandRadiants = 1;
+            float radChance = Mathf.Clamp(Cfg.IslandRadiantChance != null ? Cfg.IslandRadiantChance.Value : 0.006f, 0f, 0.25f);
+            int totalRadiants = CountIslandRadiants();
+            var trackPts = ClassicIsland.QuicksilverTrackWaypoints;
+            var trackTans = ClassicIsland.QuicksilverTrackTangents;
+            bool hasTrackLoop = trackPts != null && trackPts.Length >= 3;
+
+            foreach (var spec in targets)
+            {
+                var ss = SlimeFactory.Spec(spec.Slime);
+                if (ss == null || ss.Def == null || ss.Def.prefab == null) continue;
+                int have = CountTag(spec.Slime);
+                int need = spec.Target - have;
+                if (need <= 0) continue;
+
+                bool isQs = string.Equals(spec.Slime, "Quicksilver", StringComparison.OrdinalIgnoreCase);
+
+                // Collect cluster centers + radii for non-track slimes (or fallback when no track waypoints exist)
+                var centers = new List<(Vector3 pos, float rad)>();
+                if (!isQs || !hasTrackLoop)
+                {
+                    foreach (var cl in ClassicIsland.ManifestSlimeClusters)
+                    {
+                        if (string.Equals(cl.Kind, spec.Slime, StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(cl.Biome, spec.Biome, StringComparison.OrdinalIgnoreCase))
+                            centers.Add((cl.LocalPos, Mathf.Clamp(cl.Radius, 2.5f, 12.0f)));
+                    }
+                    if (centers.Count == 0 && isQs && _gates.Count > 0)
+                    {
+                        foreach (var g in _gates)
+                            centers.Add((g.Pos - ClassicIsland.IslandOrigin + g.Forward * 4.5f, 3.5f));
+                    }
+                    if (centers.Count == 0)
+                    {
+                        var b = ClassicIsland.Biomes.FirstOrDefault(x => x.Key == spec.Biome);
+                        centers.Add((b != null ? b.LocalCenter : Vector3.zero, xl ? 12f : 5.5f));
+                    }
+                }
+
+                for (int i = 0; i < need; i++)
+                {
+                    Vector3 spawnPos;
+                    Quaternion rot;
+
+                    if (isQs && hasTrackLoop)
+                    {
+                        // Spawn wild Quicksilvers squarely on the 10 m raceway deck, evenly distributed around the circuit!
+                        int wpIdx = ((have + i) * trackPts.Length / Math.Max(1, spec.Target)) % trackPts.Length;
+                        Vector3 wp = trackPts[wpIdx];
+                        Vector3 tan = (trackTans != null && trackTans.Length == trackPts.Length && trackTans[wpIdx].sqrMagnitude > 1e-4f)
+                            ? trackTans[wpIdx]
+                            : (trackPts[(wpIdx + 1) % trackPts.Length] - wp);
+                        tan.y = 0f;
+                        tan = tan.sqrMagnitude > 1e-4f ? tan.normalized : Vector3.forward;
+                        var right = Vector3.Cross(Vector3.up, tan);
+                        if (right.sqrMagnitude > 1e-4f) right.Normalize(); else right = Vector3.right;
+
+                        if (!FindSafeTrackSpawnPoint(wp, right, out spawnPos))
+                            continue;
+                        rot = Quaternion.LookRotation(tan, Vector3.up);
+                    }
+                    else
+                    {
+                        var (baseLocal, rad) = centers[(have + i) % centers.Count];
+                        if (!FindSafeSpawnPoint(baseLocal, 0.8f, rad, out spawnPos))
+                            continue;
+                        rot = Quaternion.Euler(0f, U.Rand(0f, 360f), 0f);
+                    }
+
+                    var go = Foods.SpawnActor(ss.Def, spawnPos, rot);
+                    if (go == null) continue;
+
+                    bool alreadyRadiant = false;
+                    try
+                    {
+                        var srCheck = go.GetComponent<SlimeRadiant>();
+                        alreadyRadiant = srCheck != null && srCheck.IsRadiant;
+                    }
+                    catch { }
+
+                    if (alreadyRadiant)
+                    {
+                        totalRadiants++;
+                    }
+                    else if (totalRadiants < MaxIslandRadiants && ss.Def.RadiantBase != null && radChance > 0f && U.Rng.NextDouble() < radChance)
+                    {
+                        try
+                        {
+                            var sr = go.GetComponent<SlimeRadiant>();
+                            if (sr != null) sr.SetRadiant(ss.Def);
+                            var app = go.GetComponent<SlimeAppearanceApplicator>();
+                            if (app != null && ss.Def.RadiantBase != null && app.Appearance != ss.Def.RadiantBase)
+                            {
+                                app.Appearance = ss.Def.RadiantBase;
+                                app.ApplyAppearance();
+                                RefreshSquashWobbleRenderers(go, clearAndRescan: true);
+                            }
+                            totalRadiants++;
+                        }
+                        catch { }
+                    }
+
+                    TrackWildActor(go, spec.Slime);
+                }
+            }
+        }
+
+        static bool FindSafeTrackSpawnPoint(Vector3 wpWorld, Vector3 rightXZ, out Vector3 worldPos)
+        {
+            var origin = ClassicIsland.IslandOrigin;
+            float maxLat = Mathf.Clamp(ClassicIsland.QuicksilverTrackWidth * 0.24f, 1.4f, 2.6f);
+            for (int attempt = 0; attempt < 6; attempt++)
+            {
+                float lat = attempt == 0 ? U.Rand(-maxLat, maxLat) : U.Rand(-maxLat * 0.5f, maxLat * 0.5f);
+                Vector3 cand = wpWorld + rightXZ * lat;
+                Vector3 local = new Vector3(cand.x - origin.x, 0f, cand.z - origin.z);
+                if (!ClassicIsland.SampleIslandGround(local, out var hit, out var nrm)) continue;
+                if (hit.y < origin.y + 2.0f || nrm.y < 0.80f) continue;
+                worldPos = hit + Vector3.up * 0.45f;
+                return true;
+            }
+            worldPos = GetSafeGroundedPos(wpWorld, 0.45f);
+            return true;
+        }
+
+        static bool FindSafeSpawnPoint(Vector3 localCenter, float minR, float maxR, out Vector3 worldPos)
+        {
+            for (int attempt = 0; attempt < 12; attempt++)
+            {
+                float ang = U.Rand(0f, Mathf.PI * 2f);
+                float r = attempt == 0 ? minR * 0.5f : U.Rand(minR, maxR);
+                var probe = new Vector3(localCenter.x + Mathf.Cos(ang) * r, 0f, localCenter.z + Mathf.Sin(ang) * r);
+                if (!ClassicIsland.SampleIslandGround(probe, out var hit, out var nrm)) continue;
+                float minNrmY = attempt < 8 ? 0.86f : 0.72f;
+                if (hit.y < ClassicIsland.IslandOrigin.y + 2.2f || nrm.y < minNrmY) continue;
+                worldPos = hit + Vector3.up * 0.45f;
+                return true;
+            }
+            if (ClassicIsland.SampleIslandGround(localCenter, out var fallback, out _) && fallback.y > ClassicIsland.IslandOrigin.y + 1.8f)
+            {
+                worldPos = fallback + Vector3.up * 0.50f;
+                return true;
+            }
+            worldPos = ClassicIsland.IslandOrigin + localCenter + Vector3.up * 0.8f;
+            return false;
+        }
+
+        /// <summary>
+        /// Single-pass 0.1 Hz island ecosystem hygiene: purges Tarrs (sanctuary rule) and caps loose uncollected wild
+        /// plorts at <see cref="MaxWildPlorts"/> (despawning excess oldest plorts gently away from Beatrix).
+        /// </summary>
+        static void MaintainIslandEcosystemHygiene()
+        {
+            if (!CoopCompat.IsSpawnAuthority(ClassicIsland.IslandOrigin)) return;
+            _plortScanBuf.Clear();
+            _alivePlortPtrs.Clear();
+            float now = Time.time;
+            var origin = ClassicIsland.IslandOrigin;
+            var player = U.Player;
+            Vector3 playerPos = player != null ? player.transform.position : origin;
+
+            try
+            {
+                foreach (var ia in Object.FindObjectsOfType<IdentifiableActor>())
+                {
+                    if (ia == null || ia.identType == null || ia.identType.IsPlayer) continue;
+                    var go = ia.gameObject;
+                    if (go == null) continue;
+                    var pos = go.transform.position;
+                    if (!ClassicIsland.IsOnIsland(pos)) continue;
+
+                    string name = ia.identType.name ?? "";
+                    if (name.IndexOf("Tarr", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        SafeDestroyActor(go, "ClassicSlimes.IslandSanctuaryNoTarr", true);
+                        continue;
+                    }
+
+                    bool isPlort = ia.identType.IsPlort || name.EndsWith("Plort", StringComparison.OrdinalIgnoreCase);
+                    if (!isPlort) continue;
+                    if (IsPlayerControlledVac(go)) continue;
+
+                    // Immediately clean any plort that tumbled below the shoreline into the Slime Sea
+                    if (pos.y < origin.y + 0.8f)
+                    {
+                        _plortFirstSeen.Remove(go.Pointer);
+                        SafeDestroyActor(go, "ClassicSlimes.IslandPlortSeaClean", true);
+                        _plortsTrimmed++;
+                        continue;
+                    }
+
+                    IntPtr ptr = go.Pointer;
+                    _alivePlortPtrs.Add(ptr);
+                    if (!_plortFirstSeen.TryGetValue(ptr, out float seenAt))
+                    {
+                        seenAt = now;
+                        _plortFirstSeen[ptr] = seenAt;
+                    }
+
+                    float dpx = pos.x - playerPos.x;
+                    float dpz = pos.z - playerPos.z;
+                    _plortScanBuf.Add(new PlortCandidate
+                    {
+                        Go = go,
+                        Ptr = ptr,
+                        SeenAt = seenAt,
+                        DistSqToPlayer = dpx * dpx + dpz * dpz,
+                    });
+                }
+            }
+            catch { }
+
+            // Prune dead/collected/off-island entries from _plortFirstSeen
+            if (_plortFirstSeen.Count > _alivePlortPtrs.Count)
+            {
+                _pruneKeysBuf.Clear();
+                foreach (var kv in _plortFirstSeen)
+                    if (!_alivePlortPtrs.Contains(kv.Key))
+                        _pruneKeysBuf.Add(kv.Key);
+                for (int i = 0; i < _pruneKeysBuf.Count; i++)
+                    _plortFirstSeen.Remove(_pruneKeysBuf[i]);
+            }
+
+            int totalPlorts = _plortScanBuf.Count;
+            if (totalPlorts > MaxWildPlorts)
+            {
+                // Prefer despawning plorts >= 5 m away from Beatrix first, then oldest first, tie-breaking farthest away
+                const float nearPlayerSq = 5.0f * 5.0f;
+                _plortScanBuf.Sort((a, b) =>
+                {
+                    int aNear = a.DistSqToPlayer < nearPlayerSq ? 1 : 0;
+                    int bNear = b.DistSqToPlayer < nearPlayerSq ? 1 : 0;
+                    if (aNear != bNear) return aNear.CompareTo(bNear);
+                    int cmpTime = a.SeenAt.CompareTo(b.SeenAt);
+                    if (cmpTime != 0) return cmpTime;
+                    return b.DistSqToPlayer.CompareTo(a.DistSqToPlayer);
+                });
+
+                int excess = totalPlorts - MaxWildPlorts;
+                int removed = 0;
+                for (int i = 0; i < excess; i++)
+                {
+                    var cand = _plortScanBuf[i];
+                    if (cand.Go == null || IsPlayerControlledVac(cand.Go)) continue;
+                    SafeDestroyActor(cand.Go, "ClassicSlimes.IslandPlortCap", true);
+                    _plortFirstSeen.Remove(cand.Ptr);
+                    _plortsTrimmed++;
+                    removed++;
+                }
+                totalPlorts -= removed;
+            }
+
+            _lastWildPlortCount = totalPlorts;
+        }
+
+        // ------------------------------------------------------------------ Quicksilver Circuit boost gates
+
+        static void PlayBoostSound(Vector3 pos)
+        {
+            var cue = ClassicIsland.CueQsBoost;
+            if (cue != null) { Snd.PlayThrottled(cue, pos, "islandQsBoost", 0.35f); return; }
+            var clip = Res.Clip("island_qs_boost");
+            if (clip != null) try { AudioSource.PlayClipAtPoint(clip, pos, 0.85f); } catch { }
+        }
+
+        static void UpdateQuicksilverGates()
+        {
+            if (_gates.Count == 0) return;
+            var player = U.Player;
+            Vector3 pPos = player != null ? player.transform.position + Vector3.up * 1.0f : Vector3.zero;
+            float now = Time.time;
+
+            foreach (var g in _gates)
+            {
+                Vector3 aperture = g.Pos + Vector3.up * 2.4f;
+
+                // 1. Beatrix running through an energy gate (widened 6.4x5.2 m arch opening)
+                if (player != null && now >= g.PlayerCooldownUntil)
+                {
+                    if ((pPos - aperture).sqrMagnitude <= 3.45f * 3.45f)
+                    {
+                        g.PlayerCooldownUntil = now + 2.5f;
+                        PlayBoostSound(g.Pos);
+                        Fx.Play("FX HyperSlimeCharge", aperture, 1.05f);
+                        ClassicIsland.ApplySpeedBoost(3.2f);
+
+                        // Energize nearby Quicksilver slimes so the circuit lights up with Beatrix!
+                        foreach (var a in _actors)
+                        {
+                            if (a.Go == null || a.Hibernated || a.Tag != "Quicksilver") continue;
+                            if ((a.Go.transform.position - g.Pos).sqrMagnitude <= 22f * 22f)
+                            {
+                                var qsNear = a.Go.GetComponent<QuicksilverSlime>();
+                                if (qsNear != null) qsNear.Overcharge(16f);
+                            }
+                        }
+                    }
+                }
+
+                // 2. Quicksilver slimes racing through the energy arches
+                foreach (var a in _actors)
+                {
+                    if (a.Go == null || a.Hibernated || a.Tag != "Quicksilver") continue;
+                    if (IsPlayerControlledVac(a.Go)) continue;
+                    if (g.SlimeCooldown.TryGetValue(a.Ptr, out float cd) && now < cd) continue;
+                    if ((a.Go.transform.position - aperture).sqrMagnitude > 4.6f * 4.6f) continue;
+
+                    g.SlimeCooldown[a.Ptr] = now + 4.0f;
+                    var qs = a.Go.GetComponent<QuicksilverSlime>();
+                    if (qs != null) qs.Overcharge(14f);
+                    var rb = a.Go.GetComponent<Rigidbody>();
+                    if (rb != null && !rb.isKinematic)
+                    {
+                        // Steer Quicksilvers cleanly along the circuit centerline tangent (handles S-curves & banked turns)
+                        Vector3 boostDir = g.Forward;
+                        if (ClassicIsland.TryGetNearestTrackFlow(a.Go.transform.position, out var trackCenter, out var flowTan, 24f))
+                        {
+                            Vector3 toCenter = trackCenter - a.Go.transform.position;
+                            toCenter.y = 0f;
+                            if (toCenter.sqrMagnitude > 1f) toCenter = toCenter.normalized * Mathf.Clamp01(toCenter.magnitude / 8f);
+                            boostDir = (flowTan * 0.90f + toCenter * 0.25f).normalized;
+                        }
+                        float curSpd = new Vector2(rb.linearVelocity.x, rb.linearVelocity.z).magnitude;
+                        float targetSpd = Mathf.Clamp(Mathf.Max(curSpd, 16.5f), 16.5f, 20.5f);
+                        rb.linearVelocity = boostDir * targetSpd + Vector3.up * Mathf.Clamp(rb.linearVelocity.y, -1.5f, 0.25f);
+                    }
+                    if (player != null && (pPos - g.Pos).sqrMagnitude < 48f * 48f)
+                    {
+                        PlayBoostSound(g.Pos);
+                        Fx.Play("FX HyperSlimeCharge", aperture, 0.75f);
+                    }
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------ Save-clean cleanup
+
+        /// <summary>
+        /// Destroys uncaptured wild actors (slimes, grove foods, and loose plorts) inside Classic Island before
+        /// GameModelPullHelpers.PullActors serializes the save so zero island actors remain floating over the Slime Sea
+        /// if the mod is later removed. Anything Beatrix vacuumed into her Vacpack or carried back to her Ranch is untouched!
+        /// </summary>
+        public static void CleanupForSave()
+        {
+            if (_lastSaveCleanFrame == Time.frameCount) return;
+            _lastSaveCleanFrame = Time.frameCount;
+
+            try { ClassicIslandGroves.CleanupForSave(); } catch { }
+            DestroyTrackedWildActors(true);
+            _plortFirstSeen.Clear();
+            _lastWildPlortCount = 0;
+        }
+
+        static void DestroyTrackedWildActors(bool includeStrayInsideIsland)
+        {
+            int removed = 0;
+            var destroyed = new HashSet<IntPtr>();
+
+            for (int i = _actors.Count - 1; i >= 0; i--)
+            {
+                var a = _actors[i];
+                _actorPtrs.Remove(a.Ptr);
+                _actors.RemoveAt(i);
+                if (a.Go == null) continue;
+                // ALWAYS check off-island/held even when a.Hibernated is true (protects Beatrix's Conservatory ranch slimes!)
+                if (IsHeldOrOffIsland(a.Go))
+                {
+                    if (a.Hibernated) SetActorHibernated(a, false);
+                    RestoreNativeHibernation(a.Go);
+                    continue;
+                }
+                destroyed.Add(a.Go.Pointer);
+                SafeDestroyActor(a.Go, "ClassicSlimes.IslandSaveClean", true);
+                removed++;
+            }
+
+            if (includeStrayInsideIsland && ClassicIsland.Built)
+            {
+                try
+                {
+                    var sc = SceneContext.Instance;
+                    var gm = sc != null ? sc.GameModel : null;
+                    var liveModels = gm != null ? gm.AllActors() : null;
+
+                    // Include inactive/hibernated actors so distant wild plorts/slimes/foods inside the island are 100% cleaned
+                    foreach (var ia in Object.FindObjectsOfType<IdentifiableActor>(true))
+                    {
+                        if (ia == null || ia.identType == null || ia.identType.IsPlayer) continue;
+                        var go = ia.gameObject;
+                        if (go == null || !go.scene.IsValid()) continue;
+                        if (!destroyed.Add(go.Pointer)) continue;
+                        if (IsHeldOrOffIsland(go)) continue;
+                        // Skip actors already removed from GameModel earlier this frame (e.g. by ClassicIslandGroves.CleanupForSave)
+                        if (liveModels != null && ia._model != null && !liveModels.ContainsKey(ia._model.actorId))
+                            continue;
+                        SafeDestroyActor(go, "ClassicSlimes.IslandSaveClean", true);
+                        removed++;
+                    }
+                }
+                catch { }
+            }
+
+            if (removed > 0 && Diag.Enabled)
+                ClassicSlimesMod.Log.Msg($"[island] save-clean destroyed {removed} wild island actors");
+        }
+
+        /// <summary>
+        /// Post-PullActors save-safety net (B-03): if Beatrix was holding an actor on her Vacpack nozzle while standing
+        /// on Classic Island when autosave fired, rewrite ONLY its serialized ActorDataV04 position to Beatrix's safe
+        /// Conservatory Portal pad (strictly scoped to ConservatoryFields's SceneGroup persistence ID so other zones
+        /// are never touched!) without disturbing live gameplay!
+        /// </summary>
+        internal static void RelocateSavedIslandActors(Il2CppSystem.Collections.Generic.List<ActorDataV04> actors, ISaveReferenceTranslation saveReferenceTranslation)
+        {
+            try
+            {
+                if (!ClassicIsland.IsIslandEnabled || !ClassicIsland.IsInHostGroup() || actors == null || actors.Count == 0) return;
+
+                int hostGroupId = -1;
+                if (saveReferenceTranslation != null)
+                {
+                    var sc = SystemContext.Instance;
+                    var loader = sc != null ? sc.SceneLoader : null;
+                    var curSg = loader != null ? loader.CurrentSceneGroup : null;
+                    if (curSg != null && string.Equals(curSg.name, ClassicIsland.HostSceneGroup, StringComparison.OrdinalIgnoreCase))
+                        hostGroupId = saveReferenceTranslation.GetPersistenceId(curSg);
+                }
+                if (hostGroupId < 0) return;
+
+                var fwd = Quaternion.Euler(0f, ClassicIsland.SafeConservatoryReturnYaw, 0f) * Vector3.forward;
+                var safeBase = ClassicIsland.SafeConservatoryReturnPos + fwd * 1.3f + Vector3.up * 0.55f;
+
+                int relocated = 0;
+                for (int i = 0; i < actors.Count; i++)
+                {
+                    var ad = actors[i];
+                    if (ad == null || ad.Pos == null || ad.SceneGroup != hostGroupId) continue;
+                    if (!ClassicIsland.IsInOffshoreZone(ad.Pos.Value)) continue;
+
+                    float ox = ((relocated % 3) - 1) * 0.30f;
+                    float oz = (relocated / 3) * 0.30f;
+                    ad.Pos.Value = safeBase + new Vector3(ox, 0f, oz);
+                    relocated++;
+                }
+                if (relocated > 0)
+                    ClassicSlimesMod.Log.Msg($"[island] save-safety: relocated {relocated} held island actor(s) to Conservatory portal pad");
+            }
+            catch (Exception e)
+            {
+                ClassicSlimesMod.Log.Warning("[island] PullActors held-relocate: " + e.Message);
+            }
+        }
+
+        static void RefreshSquashWobbleRenderers(GameObject go, bool clearAndRescan = false)
+        {
+            if (go == null) return;
+            try
+            {
+                var sws = go.GetComponentsInChildren<SquashWobbleViaShader>(true);
+                if (sws == null) return;
+                for (int i = 0; i < sws.Length; i++)
+                {
+                    var sw = sws[i];
+                    if (sw == null) continue;
+                    try
+                    {
+                        bool needsConfirm = clearAndRescan;
+                        var list = sw.renderers;
+                        if (list == null)
+                        {
+                            needsConfirm = true;
+                        }
+                        else if (clearAndRescan)
+                        {
+                            list.Clear();
+                        }
+                        else
+                        {
+                            for (int j = list.Count - 1; j >= 0; j--)
+                            {
+                                var r = list[j];
+                                if (r == null || r.WasCollected)
+                                {
+                                    list.RemoveAt(j);
+                                    needsConfirm = true;
+                                }
+                            }
+                            if (list.Count == 0) needsConfirm = true;
+                        }
+
+                        if (needsConfirm)
+                        {
+                            sw.ConfirmRenderers();
+                            list = sw.renderers;
+                            if (list != null)
+                            {
+                                for (int j = list.Count - 1; j >= 0; j--)
+                                {
+                                    var r = list[j];
+                                    if (r == null || r.WasCollected) list.RemoveAt(j);
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
+        static void SafeDestroyActor(GameObject go, string source, bool okIfNonActor)
+        {
+            if (go == null) return;
+            // Release SquashWobbleViaShader slots BEFORE DestroyActor/SetActive(false) to guarantee 0 LateUpdate NREs
+            try
+            {
+                var sws = go.GetComponentsInChildren<SquashWobbleViaShader>(true);
+                if (sws != null)
+                {
+                    for (int i = 0; i < sws.Length; i++)
+                    {
+                        var sw = sws[i];
+                        if (sw == null) continue;
+                        try
+                        {
+                            var list = sw.renderers;
+                            if (list != null)
+                            {
+                                for (int j = list.Count - 1; j >= 0; j--)
+                                {
+                                    var r = list[j];
+                                    if (r == null || r.WasCollected) list.RemoveAt(j);
+                                }
+                            }
+                            sw.ClearGlobalArrayIndex();
+                            sw.enabled = false;
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+            ClearTrails(go);
+            try { Destroyer.DestroyActor(go, source, okIfNonActor); }
+            catch { try { Object.Destroy(go); } catch { } }
+            try { if (go != null) go.SetActive(false); } catch { }
+        }
+
+        static bool IsHeldOrOffIsland(GameObject go)
+        {
+            if (go == null) return true;
+            try
+            {
+                var vac = go.GetComponent<Vacuumable>();
+                if (vac != null && (vac.IsHeld() || vac.IsCaptive())) return true;
+            }
+            catch { }
+            return !ClassicIsland.IsOnIsland(go.transform.position);
+        }
+
+        // ------------------------------------------------------------------ diagnostics
+
+        public static string Summary()
+        {
+            PruneDeadOrCaptured();
+            var counts = new SortedDictionary<string, int>();
+            int radiant = 0, activeSlimes = 0, sleepSlimes = 0;
+            for (int i = 0; i < _actors.Count; i++)
+            {
+                var a = _actors[i];
+                if (a.Go == null) continue;
+                counts[a.Tag] = counts.TryGetValue(a.Tag, out int c) ? c + 1 : 1;
+                bool isFood = a.Tag != null && a.Tag.StartsWith("food:", StringComparison.Ordinal);
+                if (!isFood)
+                {
+                    if (a.Hibernated) sleepSlimes++; else activeSlimes++;
+                    var sr = a.Go.GetComponent<SlimeRadiant>();
+                    if (sr != null && sr.IsRadiant) radiant++;
+                }
+            }
+            return $"actors={_actors.Count}(rad={radiant},slimes={activeSlimes}act/{sleepSlimes}slp,plorts={_lastWildPlortCount}/{MaxWildPlorts}[-{_plortsTrimmed}]) [" + string.Join(", ", counts.Select(kv => $"{kv.Key}x{kv.Value}")) + $"] {ClassicIslandGroves.SummaryFragment()} gates={_gates.Count} pop={_populatedOnce}";
+        }
+
+        public static string FoodCheckReport() => ClassicIslandGroves.FoodCheckReport();
+
+        public static string GroundedReport()
+        {
+            int qsTot = 0, qsGnd = 0, glTot = 0, glGnd = 0, othTot = 0, othGnd = 0;
+            for (int i = 0; i < _actors.Count; i++)
+            {
+                var a = _actors[i];
+                if (a.Go == null || a.Hibernated || (a.Tag != null && a.Tag.StartsWith("food:", StringComparison.Ordinal))) continue;
+                bool gnd = U.Grounded(a.Go.transform, Mathf.Max(0.3f, a.Go.transform.lossyScale.x));
+                if (a.Tag == "Quicksilver") { qsTot++; if (gnd) qsGnd++; }
+                else if (a.Tag == "Glitch") { glTot++; if (gnd) glGnd++; }
+                else { othTot++; if (gnd) othGnd++; }
+            }
+            return $"grounded qs={qsGnd}/{qsTot} glitch={glGnd}/{glTot} other={othGnd}/{othTot} rescued={_rescueCount}(qs={_qsRescueCount})";
+        }
+    }
+
+    [HarmonyPatch(typeof(GameModelPullHelpers), nameof(GameModelPullHelpers.PullActors))]
+    static class PullActorsIslandHeldRelocatePatch
+    {
+        static void Postfix(Il2CppSystem.Collections.Generic.List<ActorDataV04> actors, ISaveReferenceTranslation saveReferenceTranslation)
+        {
+            ClassicIslandSpawns.RelocateSavedIslandActors(actors, saveReferenceTranslation);
+        }
+    }
+}
