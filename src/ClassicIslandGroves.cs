@@ -87,6 +87,7 @@ namespace ClassicSlimes
         {
             public FoodGrove Info;
             public GameObject Host;
+            public Collider[] TreeColliders;
             public Vector3 CrownCenter;
             public float CanopyHeight;
             public int RealJointsUsed;
@@ -104,6 +105,8 @@ namespace ClassicSlimes
             public IntPtr Ptr;
             public string FoodIdent;
             public float DetachedAt;
+            public GroveRuntime SourceTree;
+            public bool RestoreTreeCol;
         }
 
         sealed class GrowerTemplate
@@ -322,6 +325,32 @@ namespace ClassicSlimes
             if (ClassicIsland.IsNearRoadOrPlaza(candLocal, 4.2f, 7.2f)) return false;
             if (!ClassicIsland.SampleIslandGround(candLocal, out var hit, out var nrm)) return false;
             if (hit.y < ClassicIsland.IslandOrigin.y + 1.8f || nrm.y < minNormalY) return false;
+
+            // Keep clear of physical Map Nodes and placed landmarks (arches, monoliths, crystal bases, wayposts, QS gates)
+            for (int m = 0; m < ClassicIsland.ManifestMapNodes.Count; m++)
+            {
+                var mn = ClassicIsland.ManifestMapNodes[m].LocalPos;
+                float dx = candLocal.x - mn.x, dz = candLocal.z - mn.z;
+                if (dx * dx + dz * dz < 5.8f * 5.8f) return false;
+            }
+            for (int l = 0; l < ClassicIslandProps.PlacedLandmarkFootprints.Count; l++)
+            {
+                var lm = ClassicIslandProps.PlacedLandmarkFootprints[l];
+                float md = lm.rad + 2.6f;
+                float dx = candLocal.x - lm.pos.x, dz = candLocal.z - lm.pos.y;
+                if (dx * dx + dz * dz < md * md) return false;
+            }
+
+            // 8-point footprint flatness check so companion fruit trees & wild veggie beds never overhang steep slopes
+            for (int k = 0; k < 8; k++)
+            {
+                float a = k * 45f * Mathf.Deg2Rad;
+                var probe = new Vector3(candLocal.x + Mathf.Cos(a) * 1.45f, candLocal.y, candLocal.z + Mathf.Sin(a) * 1.45f);
+                if (!ClassicIsland.SampleIslandGround(probe, out var ph, out _)) return false;
+                if (ph.y < ClassicIsland.IslandOrigin.y + 1.6f) return false;
+                if (hit.y - ph.y > 0.28f || ph.y - hit.y > 0.36f) return false;
+            }
+
             float min2 = minClearance * minClearance;
             foreach (var ex in existing)
             {
@@ -335,11 +364,28 @@ namespace ClassicSlimes
         static void BuildSingleGrove(Transform parent, ClassicIsland.SpotEntry sp, string foodIdent, bool isLemon, bool isTree)
         {
             Vector3 pos = ClassicIsland.IslandOrigin + sp.LocalPos;
-            Vector3 hitNrm = Vector3.up;
+            Vector3 avgNrm = Vector3.up;
+            float minGY = pos.y;
+            float maxGY = pos.y;
             if (ClassicIsland.SampleIslandGround(sp.LocalPos, out var hit, out var nrm))
             {
                 pos = hit;
-                hitNrm = nrm;
+                minGY = hit.y;
+                maxGY = hit.y;
+                Vector3 nrmSum = nrm;
+                float footR = isTree ? 0.90f : 1.65f;
+                for (int k = 0; k < 8; k++)
+                {
+                    float a = k * 45f * Mathf.Deg2Rad;
+                    var probe = new Vector3(sp.LocalPos.x + Mathf.Cos(a) * footR, sp.LocalPos.y, sp.LocalPos.z + Mathf.Sin(a) * footR);
+                    if (ClassicIsland.SampleIslandGround(probe, out var ph, out var pn))
+                    {
+                        if (ph.y < minGY) minGY = ph.y;
+                        if (ph.y > maxGY) maxGY = ph.y;
+                        nrmSum += pn;
+                    }
+                }
+                avgNrm = nrmSum.sqrMagnitude > 1e-4f ? nrmSum.normalized : nrm;
             }
 
             var tpl = GetGrowerTemplate(foodIdent, isTree);
@@ -362,23 +408,25 @@ namespace ClassicSlimes
 
             float minY = tpl != null ? tpl.MinY : 0f;
             float maxY = tpl != null ? tpl.MaxY : (isTree ? 3.2f : 0.45f);
-            float slopeSink = Mathf.Clamp((1f - hitNrm.y) * (isTree ? 2.2f : 2.2f), 0f, isTree ? 0.38f : 0.28f);
+            float drop = Mathf.Max(0f, pos.y - minGY);
             Quaternion hostRot;
             float sink;
             float hostScale = 1f;
             if (isTree)
             {
-                // Trees grow vertically upright; minY < 0 means roots ALREADY extend below pivot (do NOT bury them deeper!).
+                // Trees grow strictly upright (0 deg tilt); seat root base below minGY across the full 0.90 m collar so ZERO trunk hovers!
                 hostRot = Quaternion.Euler(0f, sp.Yaw, 0f);
                 if (isLemon && (maxY - minY) < 4.2f) hostScale = 1.20f;
-                sink = Mathf.Max(0.04f, minY * hostScale + 0.12f + slopeSink);
+                sink = Mathf.Clamp(Mathf.Max(0.05f, drop + minY * hostScale + 0.14f), 0.05f, 0.72f);
             }
             else
             {
-                // Soil mounds tilt naturally with terrain slope; keep dark dirt mound proud above terrain while base skirt stays embedded
-                Vector3 moundUp = Vector3.Slerp(Vector3.up, hitNrm, 0.72f).normalized;
-                hostRot = Quaternion.FromToRotation(Vector3.up, moundUp) * Quaternion.Euler(0f, sp.Yaw, 0f);
-                sink = Mathf.Max(0.03f, minY + 0.08f + slopeSink * 0.65f);
+                // Soil mounds hug the 9-point terrain plane gently (clamped <= 14 deg) and embed cleanly into minGY so ZERO corner floats!
+                Vector3 moundUp = Vector3.Slerp(Vector3.up, avgNrm, 0.78f).normalized;
+                Quaternion rawTilt = Quaternion.FromToRotation(Vector3.up, moundUp);
+                Quaternion clampedTilt = Quaternion.RotateTowards(Quaternion.identity, rawTilt, 14f);
+                hostRot = clampedTilt * Quaternion.Euler(0f, sp.Yaw, 0f);
+                sink = Mathf.Clamp(Mathf.Max(0.05f, minY + 0.10f + drop * 0.65f), 0.05f, 0.42f);
             }
 
             host.transform.SetPositionAndRotation(pos - Vector3.up * sink, hostRot);
@@ -396,16 +444,38 @@ namespace ClassicSlimes
                 visInst.SetActive(true);
             }
 
+            // Courtyard Stone Tree Planter: trees standing on ancient stone plazas (e.g. Quantum Ruins Phase Lemon trees)
+            // receive a sculpted stone curb ring (solid MeshCollider) + rich dark soil bed so trunks never poke bare through yellow tiles!
+            if (isTree && ClassicIsland.IsPointOnStonePlaza(sp.LocalPos.x, sp.LocalPos.z))
+            {
+                AttachCourtyardPlanter(host.transform, pos, minGY, sp.Yaw, hostScale);
+            }
+
             // Measure actual world canopy top & radius from rendered visual (prevents any fruit from ever floating above its tree!)
             float canopyHeight = isTree ? Mathf.Max(1.8f, maxY * hostScale - sink) : 0.45f;
             float canopyRadius = 1.45f * hostScale;
             if (isTree && visInst != null)
                 MeasureRenderedCanopy(visInst, pos, ref canopyHeight, ref canopyRadius);
 
+            Collider[] treeCols = null;
+            if (isTree)
+            {
+                var foundCols = new List<Collider>();
+                foreach (var c in host.GetComponentsInChildren<Collider>(true))
+                {
+                    if (c == null || !c.enabled || c.isTrigger) continue;
+                    var mc = c.TryCast<MeshCollider>();
+                    if (mc != null && (mc.sharedMesh == null || mc.sharedMesh.vertexCount == 0)) continue;
+                    foundCols.Add(c);
+                }
+                if (foundCols.Count > 0) treeCols = foundCols.ToArray();
+            }
+
             var rt = new GroveRuntime
             {
                 Info = grove,
                 Host = host,
+                TreeColliders = treeCols,
                 CrownCenter = pos + Vector3.up * (canopyHeight * 0.68f),
                 CanopyHeight = canopyHeight,
             };
@@ -417,6 +487,50 @@ namespace ClassicSlimes
 
             Groves.Add(grove);
             _runtimes.Add(rt);
+        }
+
+        static void AttachCourtyardPlanter(Transform hostTr, Vector3 groundPos, float minGY, float yaw, float hostScale)
+        {
+            if (hostTr == null || Res.Bytes("island_planter_ring.csm") == null) return;
+            var ringMesh = Res.Mesh("island_planter_ring");
+            if (ringMesh == null) return;
+
+            float invScale = hostScale > 0.01f ? (1f / hostScale) : 1f;
+            Vector3 planterWorld = new Vector3(groundPos.x, Mathf.Min(groundPos.y, minGY + 0.04f), groundPos.z);
+            Quaternion planterRot = Quaternion.Euler(0f, yaw, 0f);
+
+            var ringGo = new GameObject("CourtyardPlanterRing");
+            ringGo.layer = 0;
+            ringGo.transform.SetParent(hostTr, false);
+            ringGo.transform.SetPositionAndRotation(planterWorld, planterRot);
+            ringGo.transform.localScale = Vector3.one * invScale;
+            ringGo.AddComponent<MeshFilter>().sharedMesh = ringMesh;
+            var rmr = ringGo.AddComponent<MeshRenderer>();
+            rmr.sharedMaterial = ClassicIslandProps.RuinStoneMaterial();
+            rmr.shadowCastingMode = ShadowCastingMode.On;
+            rmr.receiveShadows = true;
+            var rmc = ringGo.AddComponent<MeshCollider>();
+            rmc.sharedMesh = ringMesh;
+            rmc.convex = false;
+            rmc.isTrigger = false;
+
+            if (Res.Bytes("island_planter_soil.csm") != null)
+            {
+                var soilMesh = Res.Mesh("island_planter_soil");
+                if (soilMesh != null)
+                {
+                    var soilGo = new GameObject("CourtyardPlanterSoil");
+                    soilGo.layer = 0;
+                    soilGo.transform.SetParent(hostTr, false);
+                    soilGo.transform.SetPositionAndRotation(planterWorld, planterRot);
+                    soilGo.transform.localScale = Vector3.one * invScale;
+                    soilGo.AddComponent<MeshFilter>().sharedMesh = soilMesh;
+                    var smr = soilGo.AddComponent<MeshRenderer>();
+                    smr.sharedMaterial = ClassicIslandProps.PlanterSoilMaterial();
+                    smr.shadowCastingMode = ShadowCastingMode.Off;
+                    smr.receiveShadows = true;
+                }
+            }
         }
 
         static void MeasureRenderedCanopy(GameObject visRoot, Vector3 groundPos, ref float canopyHeight, ref float canopyRadius)
@@ -760,8 +874,8 @@ namespace ClassicSlimes
                     }
                 }
 
-                // 3. Surgical child stripping: destroy ONLY SpawnJoint/HideOnStart/Joint editor decoys & SR2 helper quads.
-                //    NEVER destroy tree/patch/bed/dirt/mound/sprout/LOD meshes!
+                // 3. Surgical child stripping: destroy ONLY SpawnJoint/HideOnStart/Joint editor decoys & non-collider helper quads.
+                //    For fruit trees, preserve any child carrying a genuine solid physics Collider (strip preview MeshRenderer only)!
                 var allTrs = copy.GetComponentsInChildren<Transform>(true);
                 for (int i = allTrs.Length - 1; i >= 0; i--)
                 {
@@ -783,11 +897,29 @@ namespace ClassicSlimes
                         || go.GetComponent<HideOnStart>() != null
                         || go.GetComponent<Joint>() != null;
 
-                    if (isHelper || isJointDecoy)
+                    if (isJointDecoy)
+                    {
                         try { Object.DestroyImmediate(go); } catch { }
+                    }
+                    else if (isHelper)
+                    {
+                        if (isTree && HasSolidColliderInSubtree(go))
+                        {
+                            var hmr = go.GetComponent<MeshRenderer>();
+                            if (hmr != null) try { Object.DestroyImmediate(hmr); } catch { }
+                            var hmf = go.GetComponent<MeshFilter>();
+                            if (hmf != null) try { Object.DestroyImmediate(hmf); } catch { }
+                            go.layer = 0;
+                        }
+                        else
+                        {
+                            try { Object.DestroyImmediate(go); } catch { }
+                        }
+                    }
                 }
 
-                // 4. Strip all non-visual behaviours & ALL colliders (dirt mounds & canopies must be 100% Vacpack-clear!)
+                // 4. Strip non-visual behaviours; preserve genuine solid physics Colliders on fruit trees (layer 0),
+                //    while keeping veggie dirt mounds 100% collider-free so nestled veggies stay Vacpack-clear!
                 var comps = copy.GetComponentsInChildren<Component>(true);
                 for (int i = comps.Length - 1; i >= 0; i--)
                 {
@@ -805,6 +937,17 @@ namespace ClassicSlimes
                         lt.shadows = LightShadows.None;
                         continue;
                     }
+                    var col = c.TryCast<Collider>();
+                    if (col != null)
+                    {
+                        var mc = col.TryCast<MeshCollider>();
+                        bool emptyMeshCol = mc != null && (mc.sharedMesh == null || mc.sharedMesh.vertexCount == 0);
+                        if (!isTree || col.isTrigger || emptyMeshCol)
+                            try { Object.DestroyImmediate(col); } catch { }
+                        else
+                            col.enabled = true;
+                        continue;
+                    }
                     string tn = "";
                     try { tn = c.GetIl2CppType().Name; } catch { }
                     if (tn == "HDAdditionalLightData") continue;
@@ -815,18 +958,6 @@ namespace ClassicSlimes
                 {
                     if (tr != null && tr.gameObject.layer != 0)
                         tr.gameObject.layer = 0;
-                }
-
-                // 5. For fruit trees ONLY, add ONE slim lower-trunk CapsuleCollider (y = 0..1.8 m, r = 0.28 m)
-                //    so Beatrix doesn't walk through the trunk while ALL canopy branch fruits stay 100% collider-free!
-                if (isTree)
-                {
-                    var trunkCol = copy.AddComponent<CapsuleCollider>();
-                    trunkCol.center = new Vector3(0f, 0.90f, 0f);
-                    trunkCol.radius = 0.28f;
-                    trunkCol.height = 1.80f;
-                    trunkCol.direction = 1;
-                    trunkCol.isTrigger = false;
                 }
 
                 if (!HasHealthyMaterials(copy))
@@ -842,7 +973,15 @@ namespace ClassicSlimes
                     return null;
                 }
 
-                ComputeLocalYBounds(copy, out float minY, out float maxY);
+                ComputeLocalYBounds(copy, out float minY, out float maxY, out float horizR);
+
+                // 5. Guarantee every fruit tree (Phase Lemon / Pogo / Cuberry) has solid full-height trunk + inner canopy
+                //    collision on layer 0 for Beatrix & slimes (hanging FoodSocket fruits ignore tree colliders while socketed!).
+                if (isTree)
+                {
+                    EnsureSolidTreeColliders(copy, minY, maxY, horizR);
+                }
+
                 return new GrowerTemplate
                 {
                     Prefab = copy,
@@ -934,11 +1073,122 @@ namespace ClassicSlimes
             return hasRenderer;
         }
 
-        static void ComputeLocalYBounds(GameObject root, out float minY, out float maxY)
+        static bool HasSolidColliderInSubtree(GameObject go)
+        {
+            if (go == null) return false;
+            var cols = go.GetComponentsInChildren<Collider>(true);
+            if (cols == null) return false;
+            for (int i = 0; i < cols.Length; i++)
+            {
+                var c = cols[i];
+                if (c == null || c.isTrigger) continue;
+                var mc = c.TryCast<MeshCollider>();
+                if (mc != null && (mc.sharedMesh == null || mc.sharedMesh.vertexCount == 0)) continue;
+                return true;
+            }
+            return false;
+        }
+
+        static void EnsureSolidTreeColliders(GameObject copy, float minY, float maxY, float horizR)
+        {
+            if (copy == null) return;
+            int solidCount = 0;
+            float colTopY = float.MinValue;
+            var rootInv = copy.transform.worldToLocalMatrix;
+            foreach (var c in copy.GetComponentsInChildren<Collider>(true))
+            {
+                if (c == null || !c.enabled || c.isTrigger) continue;
+                var mc = c.TryCast<MeshCollider>();
+                if (mc != null && (mc.sharedMesh == null || mc.sharedMesh.vertexCount == 0)) continue;
+                solidCount++;
+                c.gameObject.layer = 0;
+                if (mc != null && mc.sharedMesh != null)
+                {
+                    var m = rootInv * mc.transform.localToWorldMatrix;
+                    var b = mc.sharedMesh.bounds;
+                    for (int k = 0; k < 8; k++)
+                    {
+                        var pt = b.center + Vector3.Scale(b.extents, new Vector3((k & 1) == 0 ? -1f : 1f, (k & 2) == 0 ? -1f : 1f, (k & 4) == 0 ? -1f : 1f));
+                        float y = m.MultiplyPoint3x4(pt).y;
+                        if (y > colTopY) colTopY = y;
+                    }
+                }
+                else
+                {
+                    var cap = c.TryCast<CapsuleCollider>();
+                    if (cap != null)
+                    {
+                        float top = c.transform.localPosition.y + cap.center.y + cap.height * 0.5f;
+                        if (top > colTopY) colTopY = top;
+                    }
+                    var sph = c.TryCast<SphereCollider>();
+                    if (sph != null)
+                    {
+                        float top = c.transform.localPosition.y + sph.center.y + sph.radius;
+                        if (top > colTopY) colTopY = top;
+                    }
+                    var box = c.TryCast<BoxCollider>();
+                    if (box != null)
+                    {
+                        float top = c.transform.localPosition.y + box.center.y + box.size.y * 0.5f;
+                        if (top > colTopY) colTopY = top;
+                    }
+                }
+            }
+
+            float treeH = Mathf.Max(2.2f, maxY - minY);
+            if (solidCount > 0 && colTopY >= minY + treeH * 0.55f)
+                return;
+
+            float trunkH = Mathf.Clamp(treeH * 0.80f, 2.0f, 4.4f);
+            float trunkR = Mathf.Clamp(horizR * 0.24f, 0.42f, 0.68f);
+            var trunkCol = copy.AddComponent<CapsuleCollider>();
+            trunkCol.center = new Vector3(0f, minY + trunkH * 0.5f, 0f);
+            trunkCol.radius = trunkR;
+            trunkCol.height = Mathf.Max(trunkH, trunkR * 2.1f);
+            trunkCol.direction = 1;
+            trunkCol.isTrigger = false;
+            trunkCol.enabled = true;
+
+            var canopyGo = new GameObject("TreeCanopyCollider");
+            canopyGo.layer = 0;
+            canopyGo.transform.SetParent(copy.transform, false);
+            canopyGo.transform.localPosition = new Vector3(0f, minY + treeH * 0.72f, 0f);
+            var canopyCol = canopyGo.AddComponent<SphereCollider>();
+            canopyCol.radius = Mathf.Clamp(horizR * 0.46f, 0.72f, 1.25f);
+            canopyCol.isTrigger = false;
+            canopyCol.enabled = true;
+        }
+
+        static void SetIgnoreTreeCollisions(GroveRuntime rt, GameObject fruitGo, bool ignore)
+        {
+            if (rt == null || rt.TreeColliders == null || rt.TreeColliders.Length == 0 || fruitGo == null) return;
+            try
+            {
+                var fCols = fruitGo.GetComponentsInChildren<Collider>(true);
+                if (fCols == null || fCols.Length == 0) return;
+                for (int i = 0; i < fCols.Length; i++)
+                {
+                    var fc = fCols[i];
+                    if (fc == null || fc.isTrigger) continue;
+                    for (int j = 0; j < rt.TreeColliders.Length; j++)
+                    {
+                        var tc = rt.TreeColliders[j];
+                        if (tc == null || !tc.enabled) continue;
+                        Physics.IgnoreCollision(fc, tc, ignore);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        static void ComputeLocalYBounds(GameObject root, out float minY, out float maxY, out float maxHorizR)
         {
             minY = float.MaxValue;
             maxY = float.MinValue;
+            maxHorizR = 1.4f;
             if (root == null) { minY = 0f; maxY = 0f; return; }
+            float hr = 0f;
             var rootInv = root.transform.worldToLocalMatrix;
             foreach (var mr in root.GetComponentsInChildren<MeshRenderer>(true))
             {
@@ -953,12 +1203,15 @@ namespace ClassicSlimes
                         (i & 1) == 0 ? -1f : 1f,
                         (i & 2) == 0 ? -1f : 1f,
                         (i & 4) == 0 ? -1f : 1f));
-                    float y = m.MultiplyPoint3x4(c).y;
-                    if (y < minY) minY = y;
-                    if (y > maxY) maxY = y;
+                    var pt = m.MultiplyPoint3x4(c);
+                    if (pt.y < minY) minY = pt.y;
+                    if (pt.y > maxY) maxY = pt.y;
+                    float r = Mathf.Sqrt(pt.x * pt.x + pt.z * pt.z);
+                    if (r > hr) hr = r;
                 }
             }
             if (minY > maxY) { minY = 0f; maxY = 0f; }
+            if (hr > 0.25f) maxHorizR = hr;
         }
 
         // ------------------------------------------------------------------ Quantum Phase Lemon shimmering branch visuals
@@ -1062,7 +1315,7 @@ namespace ClassicSlimes
         public static void EnsurePopulated(bool immediate)
         {
             if (!ClassicIsland.Built || !Cfg.EnableFoods.Value) return;
-            if (!CoopCompat.IsSpawnAuthority(ClassicIsland.IslandOrigin)) return;
+            if (!CoopCompat.IsIslandSpawnAuthority) return;
 
             float now = Time.time;
             for (int g = 0; g < _runtimes.Count; g++)
@@ -1096,6 +1349,7 @@ namespace ClassicSlimes
         /// </summary>
         public static void CleanupForSave()
         {
+            if (CoopCompat.IsCoopClient) return;
             DestroyAllManagedActors(preserveCooldowns: true);
         }
 
@@ -1117,6 +1371,7 @@ namespace ClassicSlimes
                         if (IsHeldOrOffIsland(go))
                         {
                             // Beatrix is actively vacuuming/holding this fruit during autosave -> release cleanly & DO NOT destroy!
+                            if (sock.IsTreeSocket) SetIgnoreTreeCollisions(rt, go, false);
                             RestoreDetachedPhysics(go, sock.DefaultScale, sock.OrigDrag, sock.OrigAngDrag);
                             if (preserveCooldowns)
                             {
@@ -1156,7 +1411,9 @@ namespace ClassicSlimes
                 var entry = _loose[i];
                 _managedPtrs.Remove(entry.Ptr);
                 _loose.RemoveAt(i);
-                if (entry.Go == null || IsHeldOrOffIsland(entry.Go)) continue;
+                if (entry.Go == null) continue;
+                if (entry.RestoreTreeCol) SetIgnoreTreeCollisions(entry.SourceTree, entry.Go, false);
+                if (IsHeldOrOffIsland(entry.Go)) continue;
                 SafeDestroyActor(entry.Go, "ClassicSlimes.IslandGroveSaveClean");
                 removed++;
             }
@@ -1223,6 +1480,9 @@ namespace ClassicSlimes
                     rb.rotation = sock.RestRot;
                 }
             }
+
+            if (sock.IsTreeSocket)
+                SetIgnoreTreeCollisions(rt, go, true);
 
             // Hold dynamically in socket (rb.isKinematic == false, useGravity == false -> zero downhill rolling + instant Vacpack capture!)
             if (rb != null)
@@ -1362,8 +1622,7 @@ namespace ClassicSlimes
 
             var player = U.Player;
             if (player == null) return;
-            Vector3 playerPos = player.transform.position;
-            bool playerHere = ClassicIsland.IsOnIsland(playerPos);
+            bool playerHere = CoopCompat.IsAnyPlayerOnIsland();
             float now = Time.time;
 
             if (!playerHere)
@@ -1397,15 +1656,16 @@ namespace ClassicSlimes
                 PruneTempBursts(now);
             }
 
-            bool isAuth = CoopCompat.IsSpawnAuthority(ClassicIsland.IslandOrigin);
+            bool isAuth = CoopCompat.IsIslandSpawnAuthority;
             const float NearDist2 = NearDist * NearDist;
             const float MidDist2 = MidDist * MidDist;
 
             for (int g = 0; g < _runtimes.Count; g++)
             {
                 var rt = _runtimes[g];
-                float dx = rt.Info.WorldPos.x - playerPos.x;
-                float dz = rt.Info.WorldPos.z - playerPos.z;
+                Vector3 nearPlayerPos = CoopCompat.NearestPlayerPos(rt.Info.WorldPos);
+                float dx = rt.Info.WorldPos.x - nearPlayerPos.x;
+                float dz = rt.Info.WorldPos.z - nearPlayerPos.z;
                 float d2 = dx * dx + dz * dz;
 
                 bool isNear = d2 <= NearDist2;
@@ -1618,7 +1878,13 @@ namespace ClassicSlimes
                         Ptr = ptr,
                         FoodIdent = foodIdent,
                         DetachedAt = now,
+                        SourceTree = sock.IsTreeSocket ? rt : null,
+                        RestoreTreeCol = sock.IsTreeSocket,
                     });
+                }
+                else if (sock.IsTreeSocket)
+                {
+                    SetIgnoreTreeCollisions(rt, go, false);
                 }
             }
 
@@ -1895,6 +2161,7 @@ namespace ClassicSlimes
                 if (lemon == null) continue;
                 Foods.FixLemon(lemon, false);
                 PrepareGroveFoodActor(lemon, out var lrb, out _, out _, out _, out _);
+                SetIgnoreTreeCollisions(rt, lemon, true);
 
                 Vector3 outward = dropPos - rt.Info.WorldPos;
                 outward.y = 0f;
@@ -1918,6 +2185,8 @@ namespace ClassicSlimes
                         Ptr = lptr,
                         FoodIdent = "LemonFruit",
                         DetachedAt = now,
+                        SourceTree = rt,
+                        RestoreTreeCol = true,
                     });
                 }
             }
@@ -1940,6 +2209,11 @@ namespace ClassicSlimes
                     _managedPtrs.Remove(e.Ptr);
                     _loose.RemoveAt(i);
                     continue;
+                }
+                if (e.RestoreTreeCol && (now - e.DetachedAt >= 0.35f || IsHeldOrOffIsland(e.Go)))
+                {
+                    SetIgnoreTreeCollisions(e.SourceTree, e.Go, false);
+                    e.RestoreTreeCol = false;
                 }
                 if (IsHeldOrOffIsland(e.Go))
                 {
@@ -2028,6 +2302,7 @@ namespace ClassicSlimes
         static bool IsHeldOrOffIsland(GameObject go)
         {
             if (go == null) return true;
+            if (CoopCompat.IsHeldByRemotePlayer(go)) return true;
             try
             {
                 var vac = go.GetComponent<Vacuumable>();
@@ -2040,7 +2315,7 @@ namespace ClassicSlimes
         static void SafeDestroyActor(GameObject go, string source)
         {
             if (go == null) return;
-            try { Destroyer.DestroyActor(go, source, true); }
+            try { CoopCompat.DestroySharedActor(go, source, true); }
             catch { try { Object.Destroy(go); } catch { } }
             try { go.SetActive(false); } catch { }
         }

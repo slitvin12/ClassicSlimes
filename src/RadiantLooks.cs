@@ -11,8 +11,8 @@ using Object = UnityEngine.Object;
 namespace ClassicSlimes
 {
     /// <summary>
-    /// Builds SR2 1.3.0 RadiantBase variants for Mosaic, Rad, Glitch and Quicksilver before CottonForge generates largos.
-    /// CottonForge's LargoBlend then generates RADIANT_LARGO_0 / RADIANT_LARGO_1 automatically for Rad and Mosaic largos.
+    /// Builds SR2 1.3.0 RadiantBase variants for Mosaic, Rad, Quantum, Glitch and Quicksilver before CottonForge generates largos.
+    /// CottonForge's LargoBlend then generates RADIANT_LARGO_0 / RADIANT_LARGO_1 automatically for Rad, Quantum and Mosaic largos.
     /// </summary>
     public static class RadiantLooks
     {
@@ -53,6 +53,7 @@ namespace ClassicSlimes
             int built = 0;
             if (TryBuild("Mosaic", s => BuildMosaicRadiant(s, pinkRad))) built++;
             if (TryBuild("Rad", s => BuildRadRadiant(s, pinkRad))) built++;
+            if (TryBuild("Quantum", s => BuildQuantumRadiant(s, pinkRad))) built++;
             if (TryBuild("Glitch", s => BuildGlitchRadiant(s, pinkRad))) built++;
             if (TryBuild("Quicksilver", s => BuildQuicksilverRadiant(s, pinkRad))) built++;
             ClassicSlimesMod.Log.Msg($"Radiants: built {built} classic RadiantBase variants");
@@ -87,6 +88,7 @@ namespace ClassicSlimes
                 re.name = "radiant_" + s.Key + "_slime";
                 re._slimeDefinition = s.Def;
                 re._title = s.Def.localizedName;
+                re._isUnlockedInitially = false;
                 try { re._description = CottonLibrary.Library.CreateLocalizedString("m.intro." + s.Key + "_slime", "Pedia"); } catch { }
                 string pid = null;
                 try { pid = re.PersistenceId; } catch { }
@@ -104,9 +106,25 @@ namespace ClassicSlimes
             PediaArt.RegisterPersistence();
         }
 
+        public static void EnsureRadiantUnlockProviders()
+        {
+            if (PediaArt.RadiantBySlime.Count == 0) return;
+            var pd = SceneContext.Instance?.PediaDirector;
+            if (pd == null) return;
+            var provider = pd.TryCast<Il2CppMonomiPark.SlimeRancher.Pedia.IUnlockInfoProvider>();
+            if (provider == null) return;
+            foreach (var kv in PediaArt.RadiantBySlime)
+            {
+                var re = kv.Value;
+                if (re == null) continue;
+                try { re.SetUnlockInfoProvider(provider); } catch { }
+            }
+        }
+
         public static void EnsureRadiantPediaCategory()
         {
             if (PediaArt.RadiantBySlime.Count == 0) return;
+            EnsureRadiantUnlockProviders();
             if (_radCategory == null)
             {
                 foreach (var cfg in Resources.FindObjectsOfTypeAll<Il2CppMonomiPark.SlimeRancher.Slime.RadiantSlimeDirectorConfiguration>())
@@ -175,7 +193,7 @@ namespace ClassicSlimes
         {
             if (!Available) return;
             var classicDefs = new List<SlimeDefinition>();
-            foreach (var n in new[] { "Mosaic", "Rad", "Glitch", "Quicksilver" })
+            foreach (var n in new[] { "Mosaic", "Rad", "Quantum", "Glitch", "Quicksilver" })
             {
                 var d = SlimeFactory.Spec(n)?.Def;
                 if (d != null && d.RadiantBase != null) classicDefs.Add(d);
@@ -549,6 +567,61 @@ namespace ClassicSlimes
                 Visuals.Keep(m, "RadRadiant");
             }
             var face = BuildRadRadiantFace(s.Def.AppearancesDefault[0]._face);
+            FinalizeRadiantApp(s, pinkRad, m, null, face, top, mid, bot, ammo, radCol);
+        }
+
+        // ------------------------------------------------------------------ 2b. QuantumRadiant (Astral Cosmic Violet & Starlight Plasma Spiral)
+
+        static SlimeFace BuildQuantumRadiantFace(SlimeFace src)
+        {
+            if (src == null) return null;
+            return Faces.Clone(src, "faceSlimeQuantumRadiant",
+                e =>
+                {
+                    var m = Visuals.GlowFaceMat(e, true, "_QuantumRadiant");
+                    m.Col("_EyeRed", new Color(1.00f, 0.90f, 0.42f, 1f));
+                    m.Col("_EyeGreen", new Color(1.00f, 0.98f, 0.80f, 1f));
+                    m.Col("_EyeBlue", new Color(1.00f, 1.00f, 1.00f, 1f));
+                    m.Col("_GlowColor", new Color(0f, 0f, 0f, 1f));
+                    return m;
+                },
+                mo =>
+                {
+                    var m = Visuals.GlowFaceMat(mo, false, "_QuantumRadiant");
+                    m.Col("_MouthTop", new Color(0.20f, 0.06f, 0.42f, 1f));
+                    m.Col("_MouthMid", new Color(0.84f, 0.52f, 1.00f, 1f));
+                    m.Col("_MouthBot", new Color(1.00f, 0.92f, 0.56f, 1f));
+                    m.Col("_GlowColor", new Color(0f, 0f, 0f, 1f));
+                    return m;
+                });
+        }
+
+        static void BuildQuantumRadiant(SlimeSpec s, SlimeAppearance pinkRad)
+        {
+            Color top = new(0.62f, 0.96f, 1.00f), mid = new(0.56f, 0.24f, 0.98f), bot = new(0.14f, 0.08f, 0.42f),
+                  ammo = new(0.58f, 0.42f, 1.00f), radCol = new(0.64f, 0.50f, 1.00f);
+            var m = Mat.Clone("QuantumRadiantBody", "slimePinkBaseRadiant", "slimeHyperBaseRadiant", "slimePinkBase");
+            if (m != null)
+            {
+                Mesh bodyMesh = null;
+                try
+                {
+                    var st0 = s.Def.AppearancesDefault[0]._structures?[0];
+                    var smr = st0?.Element?.Prefabs?[0]?.GetComponent<SkinnedMeshRenderer>();
+                    if (smr != null) bodyMesh = smr.sharedMesh;
+                }
+                catch { }
+                Visuals.QuantumSurface(m, bodyMesh, top, mid, bot);
+                // Luminous starlight gold-cyan spiral band inside cosmic violet radiant body
+                m.Col("_RedTopColor", new Color(1.00f, 0.96f, 0.72f));
+                m.Col("_RedMiddleColor", new Color(0.76f, 0.95f, 1.00f));
+                m.Col("_RedBottomColor", new Color(0.48f, 0.62f, 1.00f));
+                m.Flt("_GlossPower", 0.86f);
+                EnableRadiantOnBody(m, top, mid, bot, 0.55f);
+                Visuals.Keep(m, "QuantumRadiant");
+            }
+            var srcFace = Library.GetSlime("Pink")?.AppearancesDefault?[0]?._face ?? s.Def.AppearancesDefault[0]._face;
+            var face = BuildQuantumRadiantFace(srcFace);
             FinalizeRadiantApp(s, pinkRad, m, null, face, top, mid, bot, ammo, radCol);
         }
 

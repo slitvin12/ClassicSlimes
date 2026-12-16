@@ -40,9 +40,18 @@ namespace ClassicSlimes
         public static float Margin = 0.06f;
         public const string CoatName = "MosaicSlimeFacets";
 
-        static readonly Dictionary<int, Fit> Fits = new();
+        static readonly Dictionary<IntPtr, Fit> Fits = new();
         internal static int Version { get; private set; }
         static MelonLogger.Instance Log => ClassicSlimesMod.Log;
+
+        internal static void ClearSession()
+        {
+            foreach (var f in Fits.Values)
+                if (f != null && f.Template != null) try { Object.Destroy(f.Template); } catch { }
+            Fits.Clear();
+            BodyMeshSets.Clear();
+            PruneDeadMaterialCaches();
+        }
 
         /// <summary>The plain Mosaic slime body (tiles or the smooth body, including Radiant Mosaic), not a largo's tinted copy.</summary>
         internal static bool IsPlainBody(Material m)
@@ -105,6 +114,28 @@ namespace ClassicSlimes
         }
 
         static readonly Dictionary<IntPtr, Material> SmoothCopies = new(), TileOriginals = new();
+        static readonly Dictionary<string, Material> SmoothByName = new();
+
+        static void PruneDeadMaterialCaches()
+        {
+            var dead = new List<IntPtr>();
+            foreach (var kv in SmoothCopies) if (kv.Value == null) dead.Add(kv.Key);
+            foreach (var k in dead) SmoothCopies.Remove(k);
+            dead.Clear();
+            foreach (var kv in TileOriginals) if (kv.Value == null) dead.Add(kv.Key);
+            foreach (var k in dead) TileOriginals.Remove(k);
+            var deadNames = new List<string>();
+            foreach (var kv in SmoothByName) if (kv.Value == null) deadNames.Add(kv.Key);
+            foreach (var k in deadNames) SmoothByName.Remove(k);
+        }
+
+        static string BaseMatName(string n)
+        {
+            if (string.IsNullOrEmpty(n)) return "";
+            const string suffix = " (Instance)";
+            while (n.EndsWith(suffix, StringComparison.Ordinal)) n = n.Substring(0, n.Length - suffix.Length);
+            return n;
+        }
 
         /// <summary>
         /// The smooth copy of a largo tile surface (ClassicSurfaces.MosaicSurface): SR2 default body colouring (the largo
@@ -114,7 +145,16 @@ namespace ClassicSlimes
         /// </summary>
         static Material SmoothCopy(Material tile)
         {
+            if (tile == null) return null;
             if (SmoothCopies.TryGetValue(tile.Pointer, out var s) && s != null) return s;
+            if (SmoothCopies.Count > 128) PruneDeadMaterialCaches();
+            bool isInstanceClone = !Mat.IsMade(tile) && (tile.name ?? "").EndsWith(" (Instance)", StringComparison.Ordinal);
+            string baseName = BaseMatName(tile.name);
+            if (isInstanceClone && !string.IsNullOrEmpty(baseName) && SmoothByName.TryGetValue(baseName, out var shared) && shared != null)
+            {
+                SmoothCopies[tile.Pointer] = shared;
+                return shared;
+            }
             s = tile;
             if (tile.shader != null && (tile.shader.name == "SR/AMP/Slime/Body" || tile.shader.name == "SR/AMP/Slime/Body_NoWobble"))
             {
@@ -124,7 +164,7 @@ namespace ClassicSlimes
                 if (mask || bevels || shimmer)
                 {
                     s = Object.Instantiate(tile);
-                    s.name = tile.name + "_Smooth";
+                    s.name = baseName + "_Smooth";
                     s.hideFlags = HideFlags.DontUnloadUnusedAsset;
                     if (mask) { s.Kw("_BODYCOLORING_MULTI", false); s.Kw("_BODYCOLORING_DEFAULT", true); s.Flt("_BodyColoring", 0f); }
                     if (bevels) { s.Kw("_ENABLENORMALS_ON", false); s.Flt("_EnableNormals", 0f); }
@@ -135,6 +175,7 @@ namespace ClassicSlimes
                     }
                     Mat.Track(s);
                     TileOriginals[s.Pointer] = tile;
+                    if (!string.IsNullOrEmpty(baseName)) SmoothByName[baseName] = s;
                 }
             }
             SmoothCopies[tile.Pointer] = s;
@@ -148,7 +189,7 @@ namespace ClassicSlimes
             return t != null ? t.name : "";
         }
 
-        static readonly Dictionary<IntPtr, HashSet<int>> BodyMeshSets = new();
+        static readonly Dictionary<IntPtr, HashSet<IntPtr>> BodyMeshSets = new();
 
         /// <summary>A body mesh (any LOD) of the slime's live appearance: a largo's facet shell goes on its body only.</summary>
         internal static bool IsBodyMesh(Transform root, Mesh mesh)
@@ -159,7 +200,7 @@ namespace ClassicSlimes
             if (look == null) return false;
             if (!BodyMeshSets.TryGetValue(look.Pointer, out var set))
             {
-                set = new HashSet<int>();
+                set = new HashSet<IntPtr>();
                 var structures = look._structures;
                 if (structures != null)
                     foreach (var st in structures)
@@ -172,19 +213,20 @@ namespace ClassicSlimes
                             var smr = p.GetComponent<SkinnedMeshRenderer>();
                             Mesh pm = smr != null ? smr.sharedMesh : null;
                             if (pm == null) { var mf = p.GetComponent<MeshFilter>(); if (mf != null) pm = mf.sharedMesh; }
-                            if (pm != null) set.Add(pm.GetInstanceID());
+                            if (pm != null) set.Add(pm.Pointer);
                         }
                     }
                 BodyMeshSets[look.Pointer] = set;
                 Log.Msg($"Mosaic slime facets: {look.name} body meshes {set.Count}");
             }
-            return set.Contains(mesh.GetInstanceID());
+            return set.Contains(mesh.Pointer);
         }
 
         /// <summary>The shell fitted to one body mesh: per shell vertex its body triangle and its place in that triangle's frame.</summary>
         sealed class Fit
         {
             internal int BodyVerts;
+            internal string BodyName;
             internal int[] Tri;
             /// <summary>Shell vertex - corner a, in (e1, e2, n / sqrt|n|) of its triangle: follows the triangle's stretch too.</summary>
             internal V[] Off;
@@ -223,14 +265,16 @@ namespace ClassicSlimes
             internal static Shell Create(Transform root, Renderer source, SkinnedMeshRenderer skin, Mesh body, Il2CppStructArray<Vector3> rest, Il2CppStructArray<Vector3> restNormals, float[] alpha)
             {
                 if (root == null || body == null || rest == null) return null;
-                int id = body.GetInstanceID();
-                if (!Fits.TryGetValue(id, out var f))
+                IntPtr id = body.Pointer;
+                if (!Fits.TryGetValue(id, out var f) || f == null || f.Template == null || f.BodyVerts != rest.Length || f.BodyName != body.name)
                 {
+                    if (f != null && f.Template != null) try { Object.Destroy(f.Template); } catch { }
                     try { f = Build(body, rest, restNormals, alpha, MeshToRoot(root, source, skin, body)); }
                     catch (Exception e) { f = null; Log.Warning($"Mosaic slime facets {body.name}: {e}"); }
                     if (f != null) Fits[id] = f;
+                    else Fits.Remove(id);
                 }
-                return f != null ? new Shell(f) : null;
+                return f != null && f.Template != null ? new Shell(f) : null;
             }
 
             internal void Place(ReadOnlySpan<V> body)
@@ -243,10 +287,21 @@ namespace ClassicSlimes
                 for (int j = 0; j < pos.Length; j++)
                 {
                     int k = j * 3;
-                    V a = body[tri[k]], e1 = body[tri[k + 1]] - a, e2 = body[tri[k + 2]] - a, cr = V.Cross(e1, e2);
+                    V a = body[tri[k]], b = body[tri[k + 1]], c = body[tri[k + 2]];
+                    if (!float.IsFinite(a.X) || !float.IsFinite(a.Y) || !float.IsFinite(a.Z))
+                    {
+                        pos[j] = V.Zero; nrm[j] = V.UnitY; tan[j] = new V4(1f, 0f, 0f, 1f);
+                        continue;
+                    }
+                    V e1 = b - a, e2 = c - a, cr = V.Cross(e1, e2);
                     float l = cr.Length();
-                    if (l < 1e-12f) { pos[j] = a; nrm[j] = V.UnitY; continue; }
+                    if (!float.IsFinite(l) || l < 1e-12f)
+                    {
+                        pos[j] = a; nrm[j] = V.UnitY; tan[j] = new V4(1f, 0f, 0f, 1f);
+                        continue;
+                    }
                     V nf = cr / l, ns = cr / MathF.Sqrt(l), t1 = Unit(e1), t2 = V.Cross(nf, t1);
+                    if (t1 == V.Zero) { t1 = MathF.Abs(nf.Y) < 0.9f ? Unit(V.Cross(V.UnitY, nf)) : Unit(V.Cross(V.UnitX, nf)); t2 = V.Cross(nf, t1); }
                     var o = f.Off[j];
                     pos[j] = a + e1 * o.X + e2 * o.Y + ns * o.Z;
                     var q = f.Nrm[j];
@@ -382,7 +437,7 @@ namespace ClassicSlimes
                 rad[t] = MathF.Sqrt(MathF.Max(V.DistanceSquared(a, cen[t]), MathF.Max(V.DistanceSquared(b, cen[t]), V.DistanceSquared(c, cen[t]))));
             }
             float gap = Gap * size.Y, hmin = float.MaxValue, hsum = 0f; int pushed = 0;
-            var f = new Fit { BodyVerts = rv.Length, Tri = new int[n * 3], Off = new V[n], Nrm = new V[n], Tan = new V[n], TanW = new float[n], Lift = new float[n] };
+            var f = new Fit { BodyVerts = rv.Length, BodyName = body.name, Tri = new int[n * 3], Off = new V[n], Nrm = new V[n], Tan = new V[n], TanW = new float[n], Lift = new float[n] };
             for (int j = 0; j < n; j++)
             {
                 var p = P[j]; int bt = -1; float bd = float.MaxValue, bu = 0f, bw = 0f; V bc = default;

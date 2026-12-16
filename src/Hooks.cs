@@ -131,7 +131,9 @@ namespace ClassicSlimes
         {
             try
             {
+                if (__instance == null) return;
                 var go = __instance.gameObject;
+                var r = go.GetComponent<RadSlime>(); if (r != null) r.OnWater();
                 var q = go.GetComponent<QuantumSlime>(); if (q != null) q.OnWater();
                 var m = go.GetComponent<MosaicSlime>(); if (m != null) m.OnWater();
                 var g = go.GetComponent<GlitchSlime>(); if (g != null) g.OnWater();
@@ -165,7 +167,14 @@ namespace ClassicSlimes
     {
         static bool Prefix(SlimeRandomMove __instance)
         {
-            try { return !Cfg.QuicksilverRuns.Value || QuicksilverSlime.NoHop.Count == 0 || !QuicksilverSlime.NoHop.ContainsKey(__instance.Pointer); }
+            try
+            {
+                if (!Cfg.QuicksilverRuns.Value || __instance == null || QuicksilverSlime.NoHop.Count == 0) return true;
+                IntPtr ptr = __instance.Pointer;
+                if (!QuicksilverSlime.NoHop.TryGetValue(ptr, out var qs)) return true;
+                if (qs == null) { QuicksilverSlime.NoHop.Remove(ptr); return true; }
+                return false;
+            }
             catch { return true; }
         }
     }
@@ -178,7 +187,10 @@ namespace ClassicSlimes
         {
             try
             {
-                if (!Cfg.QuicksilverRuns.Value || QuicksilverSlime.NoHop.Count == 0 || !QuicksilverSlime.NoHop.TryGetValue(__instance.Pointer, out var qs) || qs == null) return true;
+                if (!Cfg.QuicksilverRuns.Value || __instance == null || QuicksilverSlime.NoHop.Count == 0) return true;
+                IntPtr ptr = __instance.Pointer;
+                if (!QuicksilverSlime.NoHop.TryGetValue(ptr, out var qs)) return true;
+                if (qs == null) { QuicksilverSlime.NoHop.Remove(ptr); return true; }
                 var t = __instance._target;
                 if (t != null) qs.RunTo(t.transform.position);
                 return false;
@@ -285,7 +297,7 @@ namespace ClassicSlimes
             {
                 if (mf == null || mf.sharedMesh == null) continue;
                 var mr = mf.GetComponent<MeshRenderer>();
-                if (mr != null && mr.sharedMaterial != null) { srcMf = mf; srcMr = mr; break; }
+                if (mr != null && Fx.HealthyMaterial(mr.sharedMaterial)) { srcMf = mf; srcMr = mr; break; }
             }
             if (srcMf == null || srcMr == null) return;
 
@@ -471,9 +483,35 @@ namespace ClassicSlimes
             {
                 if (__instance == null) return;
                 var gi = __instance.GetComponent<GordoIdentifiable>();
-                if (gi != null && Gordos.IsClassicGordoType(gi.identType)) Gordos.Extras(__instance.gameObject, gi.identType);
+                if (gi != null && Gordos.IsClassicGordoType(gi.identType))
+                {
+                    var rw = __instance.GetComponent<GordoRewardsBase>();
+                    if (rw != null && rw._slimeDefinition == null && __instance.SlimeDefinition != null)
+                        rw._slimeDefinition = __instance.SlimeDefinition;
+                    Gordos.Extras(__instance.gameObject, gi.identType);
+                }
             }
             catch { }
+        }
+    }
+
+    /// <summary>
+    /// Guards GameModel.UnregisterGordo against KeyNotFoundException when test, snared, burst, or unloaded gordos
+    /// run OnDestroy after their GordoModel was already destroyed or never registered.
+    /// </summary>
+    [HarmonyPatch(typeof(Il2CppMonomiPark.SlimeRancher.DataModel.GameModel), nameof(Il2CppMonomiPark.SlimeRancher.DataModel.GameModel.UnregisterGordo))]
+    static class UnregisterGordoGuardPatch
+    {
+        static bool Prefix(Il2CppMonomiPark.SlimeRancher.DataModel.GameModel __instance, string gordoId)
+        {
+            try
+            {
+                if (__instance == null || string.IsNullOrEmpty(gordoId)) return false;
+                var dict = __instance.gordos;
+                if (dict == null || !dict.ContainsKey(gordoId)) return false;
+            }
+            catch { return false; }
+            return true;
         }
     }
 
@@ -503,7 +541,7 @@ namespace ClassicSlimes
                     "ParsnipVeggie" => "Mosaic",
                     _ => null
                 };
-                if (key == null || !Gordos.Types.TryGetValue(key, out var gordoType) || gordoType == null) return;
+                if (key == null || !Gordos.Types.TryGetValue(key, out var gordoType) || gordoType == null || gordoType.prefab == null) return;
                 bool master = (__instance.ident?.name ?? "").IndexOf("Master", StringComparison.OrdinalIgnoreCase) >= 0;
                 if (master || U.Rng.NextDouble() < 0.45) __result = gordoType;
             }

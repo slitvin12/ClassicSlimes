@@ -154,7 +154,8 @@ namespace ClassicSlimes
                 case "slimefacets": L(SlimeFacets.Cmd(a)); break;   // slimefacets [on|off|largos on|off|mesh slime|gordo|scale k|margin m|gap g|body smooth|tiles]: SR1 facet shell on the Mosaic slimes (largos: on the body)
                 case "spawnslime": L(DevSpawn.Cmd(a)); break;   // spawnslime ident [n] [dist] | spawnslime clear: live test slimes in front of the camera
                 case "gordofacets": L(GordoFacets.Cmd(a)); break;   // gordofacets [on|off|scale k|fit on|off|offset x y z|flat k|shimmer on|off|body smooth|tiles|top|mid|bottom r g b|drift x]: SR1 facet shell of the Mosaic gordo
-                case "island": L(ClassicIsland.Cmd(a)); break;   // island [info|lang [code|auto]|portal|save|tex|foodcheck|map <arg>|tp cove|rad|quantum|mosaic|quicksilver|glitch|portal|node_south|node_north|home|respawn|rebuild]: Classic Island diagnostics and navigation
+                case "island": L(ClassicIsland.Cmd(a)); break;   // island [info|audit|lang [code|auto]|portal|save|tex|foodcheck|map <arg>|tp cove|rad|quantum|mosaic|quicksilver|glitch|portal|node_south|node_north|home|respawn|rebuild]: Classic Island diagnostics and navigation
+                case "islandaudit": L(ClassicIslandProps.RunIslandAudit()); break;   // islandaudit: full 3D model, 4-corner grounding, tilt, overlap, encroachment & shader audit -> island_audit.txt
                 case "savegame": GameContext.Instance.AutoSaveDirector.SaveGameAndFlush(); L("savegame: saved"); break;
                 case "foodspots": L(Foods.FoodSpots()); break;   // wild SR1 food patches / trees, nearest first
                 case "market": L(Market.Info()); break;   // classic plort prices + market board slots

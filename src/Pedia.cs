@@ -23,7 +23,7 @@ namespace ClassicSlimes
         static readonly Dictionary<IntPtr, Sprite> PlortArt = new();   // small secondary picture (the plort) on the slime page
         public static readonly Dictionary<IntPtr, RadiantSlimePediaEntry> RadiantBySlime = new();
         public static readonly Dictionary<IntPtr, Sprite> RadiantCardSprites = new();
-        static readonly Dictionary<IntPtr, PediaEntry> RadiantScreenEntry = new();
+        static readonly HashSet<IntPtr> BoundRadiantScreens = new();
         static readonly HashSet<IntPtr> LoggedRadCard = new();
         // every icon view that currently shows one of our entries (the details page has several of them, e.g. the
         // default and the slime icon highlights; only one is visible) - re-applied every frame while it is active
@@ -36,8 +36,8 @@ namespace ClassicSlimes
         static readonly Dictionary<string, Sprite> GameSprites = new();
         static readonly Dictionary<IntPtr, Sprite> Applied = new();                  // image -> sprite we last wrote
         static readonly Dictionary<IntPtr, Sprite> Original = new();                 // image -> sprite it had before we first changed it
-        static readonly Dictionary<IntPtr, (Vector2 cell, Vector2 spacing)> OrigGridLayout = new();
-        static readonly Dictionary<IntPtr, (Vector2 pos, float stepX, float stepY, int cols)> OrigManualGrid = new();
+        static readonly Dictionary<IntPtr, (Vector2 cell, Vector2 spacing, int origRows)> OrigGridLayout = new();
+        static readonly Dictionary<IntPtr, (Vector2 pos, float stepX, float stepY, int cols, int origRows)> OrigManualGrid = new();
         static bool _err;
 
         public static void Register(IdentifiableType ident, Sprite art)
@@ -59,7 +59,7 @@ namespace ClassicSlimes
             Original.Clear();
             GameSprites.Clear();
             Logged.Clear();
-            RadiantScreenEntry.Clear();
+            BoundRadiantScreens.Clear();
             LoggedRadCard.Clear();
             OrigGridLayout.Clear();
             OrigManualGrid.Clear();
@@ -72,10 +72,19 @@ namespace ClassicSlimes
             if (cardArt != null) RadiantCardSprites[entry.Pointer] = cardArt;
         }
 
-        internal static void EnsureRadiantScreen(PediaRadiantSlimeScreen scr)
+        internal static void MarkRadiantBound(PediaRadiantSlimeScreen scr, bool bound)
         {
             if (scr == null) return;
-            var rt = scr._category?.TryCast<PediaRuntimeCategory>();
+            if (bound) BoundRadiantScreens.Add(scr.Pointer);
+            else BoundRadiantScreens.Remove(scr.Pointer);
+        }
+
+        internal static void EnsureRadiantScreen(PediaRadiantSlimeScreen scr, IPediaRuntimeCategory<PediaEntry> catOverride = null, bool bindNewButtons = true)
+        {
+            if (scr == null) return;
+            RadiantLooks.EnsureRadiantUnlockProviders();
+            var cat = catOverride ?? scr._category;
+            var rt = cat?.TryCast<PediaRuntimeCategory>();
             var items = rt?._items;
             RadiantLooks.EnsureRadiantEntriesInRuntimeList(items);
             if (items == null || scr._buttons == null || scr._buttons.Length == 0) return;
@@ -87,6 +96,12 @@ namespace ClassicSlimes
                 var parent = scr._buttons[0].transform.parent?.TryCast<RectTransform>();
                 if (tpl != null && parent != null)
                 {
+                    bool wasBound = BoundRadiantScreens.Contains(scr.Pointer);
+                    if (wasBound)
+                    {
+                        try { scr.DoUnbindInputs(); } catch { }
+                    }
+
                     var list = new List<PediaEntryIconButton>(items.Count);
                     for (int i = 0; i < origLen; i++) list.Add(scr._buttons[i]);
                     for (int i = origLen; i < items.Count; i++)
@@ -95,6 +110,33 @@ namespace ClassicSlimes
                         cloneGo.name = tpl.gameObject.name + "_Classic_" + i;
                         cloneGo.SetActive(true);
                         var nb = cloneGo.GetComponent<PediaEntryIconButton>();
+                        if (nb != null)
+                        {
+                            nb.enabled = true;
+                            // Clear any runtime event delegates so SR2's native DoBindInputs subscribes cleanly.
+                            nb.PointerSelected = null;
+                            nb.PointerDeselected = null;
+                            nb.PointerClicked = null;
+                            try
+                            {
+                                var rootGraphic = cloneGo.GetComponent<Graphic>();
+                                if (rootGraphic != null)
+                                {
+                                    rootGraphic.enabled = true;
+                                    rootGraphic.raycastTarget = true;
+                                }
+                            }
+                            catch { }
+                            try
+                            {
+                                if (nb._spring != null)
+                                {
+                                    nb._spring.SetGoal(0f);
+                                    nb._spring.ForceToGoal();
+                                }
+                            }
+                            catch { }
+                        }
                         list.Add(nb);
                     }
                     scr._buttons = Gc.Array(list);
@@ -102,16 +144,15 @@ namespace ClassicSlimes
                     var glg = parent.GetComponent<GridLayoutGroup>();
                     if (glg != null)
                     {
-                        if (!OrigGridLayout.TryGetValue(glg.Pointer, out var orig))
-                        {
-                            orig = (glg.cellSize, glg.spacing);
-                            OrigGridLayout[glg.Pointer] = orig;
-                        }
                         int cols = glg.constraint == GridLayoutGroup.Constraint.FixedColumnCount && glg.constraintCount > 0
                             ? glg.constraintCount : 6;
+                        if (!OrigGridLayout.TryGetValue(glg.Pointer, out var orig))
+                        {
+                            orig = (glg.cellSize, glg.spacing, Mathf.Max(1, (origLen + cols - 1) / cols));
+                            OrigGridLayout[glg.Pointer] = orig;
+                        }
                         int rows = (items.Count + cols - 1) / cols;
-                        int origRows = (origLen + cols - 1) / cols;
-                        if (rows > origRows)
+                        if (rows > orig.origRows)
                         {
                             glg.cellSize = orig.cell * 0.82f;
                             glg.spacing = orig.spacing * 0.78f;
@@ -139,14 +180,14 @@ namespace ClassicSlimes
                                     stepY = p.y - y0;
                                 }
                             }
-                            mg = (pos0, stepX, stepY, cols);
+                            int oRows = Mathf.Max(1, (origLen + Mathf.Max(1, cols) - 1) / Mathf.Max(1, cols));
+                            mg = (pos0, stepX, stepY, cols, oRows);
                             OrigManualGrid[parent.Pointer] = mg;
                         }
                         if (mg.cols > 1 && mg.stepX != 0f && mg.stepY != 0f)
                         {
                             int rows = (items.Count + mg.cols - 1) / mg.cols;
-                            int origRows = (origLen + mg.cols - 1) / mg.cols;
-                            float scale = rows > origRows ? Mathf.Clamp((float)origRows / rows, 0.80f, 0.92f) : 1f;
+                            float scale = rows > mg.origRows ? Mathf.Clamp((float)mg.origRows / rows, 0.80f, 0.92f) : 1f;
                             float useStepY = mg.stepY * scale;
                             for (int i = 0; i < list.Count; i++)
                             {
@@ -154,45 +195,48 @@ namespace ClassicSlimes
                                 if (rtB == null) continue;
                                 int r = i / mg.cols, c = i % mg.cols;
                                 rtB.anchoredPosition = new Vector2(mg.pos.x + c * mg.stepX, mg.pos.y + r * useStepY);
-                                if (rows > origRows) rtB.localScale = Vector3.one * scale;
+                                rtB.localRotation = Quaternion.identity;
+                                rtB.localScale = rows > mg.origRows ? Vector3.one * scale : Vector3.one;
                             }
                         }
                     }
 
-                    for (int i = origLen; i < list.Count; i++)
+                    if (bindNewButtons)
                     {
-                        var nb = list[i];
-                        if (nb == null) continue;
-                        try { nb.BindItem(i, items[i]); }
-                        catch { try { nb.SetData(items[i]); } catch { } }
-                        try { scr._SetCategory_b__22_0(nb, items[i]); } catch { }
-                        try { nb.SetState(false, false); } catch { }
+                        for (int i = origLen; i < list.Count; i++)
+                        {
+                            var nb = list[i];
+                            if (nb == null) continue;
+                            try { scr._SetCategory_b__22_0(nb, items[i]); }
+                            catch { try { nb.SetData(items[i]); } catch { } }
+                            try { nb.SetState(false, false); } catch { }
+                        }
                     }
                     try { UnityEngine.UI.LayoutRebuilder.ForceRebuildLayoutImmediate(parent); } catch { }
-                    if (Diag.Enabled) ClassicSlimesMod.Log.Msg($"[pedia-rad] expanded Radiant grid buttons {origLen} -> {list.Count} (glg={glg != null})");
+                    if (wasBound)
+                    {
+                        try { scr.DoBindInputs(); } catch { }
+                    }
+                    if (Diag.Enabled) ClassicSlimesMod.Log.Msg($"[pedia-rad] expanded Radiant grid buttons {origLen} -> {list.Count} (glg={glg != null}, wasBound={wasBound})");
                 }
             }
 
-            if (scr._buttons != null)
+            SyncRadiantGridNav(scr, items.Count);
+        }
+
+        internal static void SyncRadiantGridNav(PediaRadiantSlimeScreen scr, int itemCount = -1)
+        {
+            if (scr == null || scr._buttons == null || scr._buttons.Length == 0) return;
+            if (itemCount < 0)
             {
-                for (int i = 0; i < scr._buttons.Length; i++)
-                {
-                    var b = scr._buttons[i];
-                    if (b == null) continue;
-                    if (b.PointerSelected == null)
-                        b.PointerSelected = new Action<PediaEntryIconButton>(btn => scr.OnPointerSelectedButton(btn));
-                    if (b.PointerDeselected == null)
-                        b.PointerDeselected = new Action<PediaEntryIconButton>(btn => scr.OnPointerDeselectedButton(btn));
-                    if (b.PointerClicked == null)
-                        b.PointerClicked = new Action<PediaEntryIconButton>(btn => scr.OnPointerClickedButton(btn));
-                }
+                var rt = scr._category?.TryCast<PediaRuntimeCategory>();
+                itemCount = rt?._items != null ? rt._items.Count : scr._buttons.Length;
             }
-
             if (scr._gridNavigation != null)
             {
-                int navCount = Mathf.Min(items.Count, scr._buttons.Length);
+                int navCount = Mathf.Min(itemCount, scr._buttons.Length);
                 int cols = Mathf.Max(1, scr._gridNavigation.NumColumns);
-                int rows = (navCount + cols - 1) / cols;
+                int rows = Mathf.Max(1, (navCount + cols - 1) / cols);
                 if (scr._gridNavigation.NumRows < rows || scr._gridNavigation._totalCount != navCount)
                 {
                     int sel = scr._gridNavigation.SelectedIndex;
@@ -205,17 +249,14 @@ namespace ClassicSlimes
             if (scr._previousSelectedIndex >= scr._buttons.Length) scr._previousSelectedIndex = -1;
         }
 
-        internal static void ShownRadiant(PediaRadiantSlimeScreen scr, PediaEntry entry)
-        {
-            if (scr == null) return;
-            RadiantScreenEntry[scr.Pointer] = entry;
-            ApplyRadiantCard(scr, entry);
-        }
-
         internal static void TickRadiantScreen(PediaRadiantSlimeScreen scr)
         {
-            if (scr == null || !RadiantScreenEntry.TryGetValue(scr.Pointer, out var entry)) return;
-            if (entry != null && RadiantCardSprites.ContainsKey(entry.Pointer)) ApplyRadiantCard(scr, entry);
+            if (scr == null) return;
+            var rt = scr._category?.TryCast<PediaRuntimeCategory>();
+            var items = rt?._items;
+            int sel = scr._gridNavigation != null ? scr._gridNavigation.SelectedIndex : -1;
+            PediaEntry entry = (items != null && sel >= 0 && sel < items.Count) ? items[sel] : null;
+            ApplyRadiantCard(scr, entry);
         }
 
         static void ApplyRadiantCard(PediaRadiantSlimeScreen scr, PediaEntry entry)
@@ -225,7 +266,7 @@ namespace ClassicSlimes
             Sprite sp = null;
             if (entry != null && RadiantCardSprites.TryGetValue(entry.Pointer, out sp) && sp != null)
             {
-                try { ours = SceneContext.Instance?.PediaDirector?.IsUnlocked(entry) == true; } catch { }
+                try { ours = entry.IsAvailable && (SceneContext.Instance?.PediaDirector?.IsUnlocked(entry) ?? true); } catch { }
             }
             if (Diag.Enabled && entry != null && RadiantCardSprites.ContainsKey(entry.Pointer) && LoggedRadCard.Add(entry.Pointer))
             {
@@ -546,26 +587,66 @@ namespace ClassicSlimes
     static class PediaRadiantScreenPatch
     {
         [HarmonyPrefix]
+        [HarmonyPatch(nameof(PediaRadiantSlimeScreen.SetCategory))]
+        static void SetCategoryPrefix(PediaRadiantSlimeScreen __instance, IPediaRuntimeCategory<PediaEntry> category)
+        {
+            try { PediaArt.EnsureRadiantScreen(__instance, category, false); }
+            catch (Exception e) { ClassicSlimesMod.Log.Warning("PediaRadiant SetCategory prefix: " + e.Message); }
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(nameof(PediaRadiantSlimeScreen.SetCategory))]
+        static void SetCategoryPostfix(PediaRadiantSlimeScreen __instance)
+        {
+            try { PediaArt.SyncRadiantGridNav(__instance); }
+            catch (Exception e) { ClassicSlimesMod.Log.Warning("PediaRadiant SetCategory postfix: " + e.Message); }
+        }
+
+        [HarmonyPrefix]
         [HarmonyPatch(nameof(PediaRadiantSlimeScreen.BeforeFadeIn))]
         static void BeforeFadeInPrefix(PediaRadiantSlimeScreen __instance)
         {
-            try { PediaArt.EnsureRadiantScreen(__instance); }
+            try { PediaArt.EnsureRadiantScreen(__instance, null, true); }
             catch (Exception e) { ClassicSlimesMod.Log.Warning("PediaRadiant BeforeFadeIn: " + e.Message); }
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(nameof(PediaRadiantSlimeScreen.DoBindInputs))]
+        static void DoBindInputsPrefix(PediaRadiantSlimeScreen __instance)
+        {
+            try { PediaArt.EnsureRadiantScreen(__instance, null, true); }
+            catch (Exception e) { ClassicSlimesMod.Log.Warning("PediaRadiant DoBindInputs prefix: " + e.Message); }
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(nameof(PediaRadiantSlimeScreen.DoBindInputs))]
+        static void DoBindInputsPostfix(PediaRadiantSlimeScreen __instance)
+        {
+            try { PediaArt.MarkRadiantBound(__instance, true); }
+            catch { }
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(nameof(PediaRadiantSlimeScreen.DoUnbindInputs))]
+        static void DoUnbindInputsPostfix(PediaRadiantSlimeScreen __instance)
+        {
+            try { PediaArt.MarkRadiantBound(__instance, false); }
+            catch { }
         }
 
         [HarmonyPrefix]
         [HarmonyPatch(nameof(PediaRadiantSlimeScreen.ViewEntry))]
         static void ViewEntryPrefix(PediaRadiantSlimeScreen __instance)
         {
-            try { PediaArt.EnsureRadiantScreen(__instance); }
+            try { PediaArt.EnsureRadiantScreen(__instance, null, true); }
             catch (Exception e) { ClassicSlimesMod.Log.Warning("PediaRadiant ViewEntry prefix: " + e.Message); }
         }
 
         [HarmonyPostfix]
         [HarmonyPatch(nameof(PediaRadiantSlimeScreen.ViewEntry))]
-        static void ViewEntryPostfix(PediaRadiantSlimeScreen __instance, PediaEntry entry)
+        static void ViewEntryPostfix(PediaRadiantSlimeScreen __instance)
         {
-            try { PediaArt.ShownRadiant(__instance, entry); }
+            try { PediaArt.TickRadiantScreen(__instance); }
             catch (Exception e) { ClassicSlimesMod.Log.Warning("PediaRadiant ViewEntry: " + e.Message); }
         }
 
@@ -573,7 +654,7 @@ namespace ClassicSlimes
         [HarmonyPatch("Update")]
         static void UpdatePrefix(PediaRadiantSlimeScreen __instance)
         {
-            try { PediaArt.EnsureRadiantScreen(__instance); }
+            try { PediaArt.EnsureRadiantScreen(__instance, null, true); }
             catch { }
         }
 
@@ -586,6 +667,36 @@ namespace ClassicSlimes
         }
     }
 
+    [HarmonyPatch(typeof(Il2CppMonomiPark.SlimeRancher.UI.Framework.Components.UIImageDynamicLoader), nameof(Il2CppMonomiPark.SlimeRancher.UI.Framework.Components.UIImageDynamicLoader.TryAcquireCurrentHandle))]
+    static class RadiantLoaderSkipPatch
+    {
+        static bool Prefix(Il2CppMonomiPark.SlimeRancher.UI.Framework.Components.UIImageDynamicLoader __instance)
+        {
+            try
+            {
+                var src = __instance?._iconSource?.TryCast<PediaEntry>();
+                if (src != null && PediaArt.RadiantCardSprites.ContainsKey(src.Pointer))
+                    return false;
+            }
+            catch { }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(PediaDirector), nameof(PediaDirector.InitForLevel))]
+    static class PediaDirectorInitPatch
+    {
+        static void Postfix()
+        {
+            try
+            {
+                RadiantLooks.EnsureRadiantPediaCategory();
+                PediaArt.RegisterPersistence();
+            }
+            catch { }
+        }
+    }
+
     [HarmonyPatch(typeof(Il2CppMonomiPark.SlimeRancher.Slime.RadiantSlimeDirector), nameof(Il2CppMonomiPark.SlimeRancher.Slime.RadiantSlimeDirector.UnlockRadiantPediaEntry))]
     static class UnlockRadiantPediaPatch
     {
@@ -594,6 +705,7 @@ namespace ClassicSlimes
             try
             {
                 if (radiantBaseType == null || !PediaArt.RadiantBySlime.TryGetValue(radiantBaseType.Pointer, out var re) || re == null) return;
+                RadiantLooks.EnsureRadiantPediaCategory();
                 var pd = SceneContext.Instance?.PediaDirector;
                 if (pd != null && !pd.IsUnlocked(re)) pd.Unlock(re, true);
             }

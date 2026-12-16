@@ -29,22 +29,44 @@ namespace ClassicSlimes
 
         const float MidLoadDist = 230f;
         const float MidUnloadDist = 252f;   // +22 m hysteresis
-        const float NearLoadDist = 114f;
-        const float NearUnloadDist = 125f;
-        const float WarpImmediateMidDist = 125f;
+        const float NearLoadDist = 128f;    // sweeping meadow vistas out to ~130 m
+        const float NearUnloadDist = 140f;  // +12 m hysteresis
+        const float WarpImmediateMidDist = 132f;
         const float EvalInterval = 0.25f;   // 4 Hz streaming evaluation
         const int MaxTogglesPerFrame = 2;   // smooth amortized chunk toggles, 0 frame spikes
         const float WarpSnapDistSq = 45f * 45f;
 
-        // Native SR2 grass patches per surface in the 1.4.0 build.
-        const int TargetMeadowLargeGrass = 8400;
-        const int TargetMeadowSmallGrass = 9900;
-        const int TargetBiomeLargeGrass = 450;
-        const int TargetBiomeSmallGrass = 1350;
-        const int TargetHillsideLargeGrass = 1300;
-        const int TargetHillsideSmallGrass = 3100;
-        const int TargetTracksideRibbonGrass = 900;
-        const int TargetPathsideRibbonGrass = 600;
+        // Smooth distance LOD cutoffs inside Near chunks (zero per-frame allocations):
+        //   LodTier 0: wide sculpted 32-blade meadow carpets + large native SR2 grass carpets (out to 132 m!)
+        //   LodTier 1: sweeping tall meadow plumes + compact slope patches + native detail tufts (out to 96 m)
+        //   LodTier 2: wildflowers (76 m) & roadside pebbles (52 m)
+        const float LodTier0DistSq = 132f * 132f;
+        const float LodTier1DistSq = 96f * 96f;
+        const float LodFlowerDistSq = 76f * 76f;
+        const float LodPebbleDistSq = 52f * 52f;
+
+        // Sweeping ordinary SR2 meadow grass system:
+        // Custom 22-32 blade sculpted curved ordinary grass patches (0.84..1.32 m base width, 0.38..0.90 m blade height,
+        // upward-blended stylized HDRP normals, root-to-tip shading, native SR2 wind sway & player pushdown) blended
+        // seamlessly with slope-fixed authentic SR2 grass carpets across all 198,000 m2 of Classic Island's meadows
+        // (island_surf_grass), craters/gorges (island_surf_biome), and grassy hillsides/embankments (island_surf_cliff).
+        const int TargetMeadowWideSculpted = 14800;
+        const int TargetMeadowTallSculpted = 10800;
+        const int TargetMeadowNativeLarge = 9400;
+        const int TargetMeadowNativeDetail = 4400;
+
+        const int TargetBiomeWideSculpted = 2200;
+        const int TargetBiomeTallSculpted = 2000;
+        const int TargetBiomeNativeLarge = 1100;
+        const int TargetBiomeNativeDetail = 700;
+
+        const int TargetHillsideWideSculpted = 4600;
+        const int TargetHillsideSlopeSculpted = 6800;
+        const int TargetHillsideNativeLarge = 2200;
+        const int TargetHillsideNativeDetail = 1600;
+
+        const int TargetTracksideRibbonGrass = 2200;
+        const int TargetPathsideRibbonGrass = 1600;
 
         const int TargetMeadowFlowers = 2000;
         const int TargetBiomeFlowers = 380;
@@ -54,7 +76,7 @@ namespace ClassicSlimes
 
         const int TargetPathPebbles = 550;
         const int TargetTrackPebbles = 300;
-        const int FallbackSculptedTufts = 26000;
+        const int FallbackSculptedTufts = 32000;
         const int TargetTier0Trees = 60;
 
         static MelonLogger.Instance Log => ClassicSlimesMod.Log;
@@ -72,16 +94,9 @@ namespace ClassicSlimes
             public float TrunkCollarY;
             public float FootprintRadius;
             public bool IsTree;
+            public int SolidColliderCount;
+            public string ColliderNote;
             public string MatSummary;
-        }
-
-        sealed class RawMeshData
-        {
-            public Vector3[] Verts;
-            public Vector3[] Normals;
-            public Vector2[] Uvs;
-            public Color[] Colors;
-            public int[] Tris;
         }
 
         sealed class InstancedStyle
@@ -91,12 +106,16 @@ namespace ClassicSlimes
             public Material Mat;
             public float FootprintRadius;
             public float MeshMinY;
-            public float ScaleMin = 1.05f;
-            public float ScaleMax = 1.42f;
+            public float ScaleMin = 1.00f;
+            public float ScaleMax = 1.36f;
             public float HeightBoost = 1.12f;
-            public float BaseSink = 0.01f;
-            public float MaxSlopeSink = 0.06f;
+            public float BaseSink = 0.05f;
+            public float MaxSlopeSink = 0.08f;
+            public float SlopeAlign = 0.80f;
+            public float MaxDistSq = LodTier0DistSq;
             public bool UseColorProp;
+            public bool IsSculpted;
+            public bool PreserveAccentColor;
             public string SourceTag;
         }
 
@@ -107,15 +126,7 @@ namespace ClassicSlimes
             public Il2CppStructArray<Matrix4x4> Matrices;
             public int Count;
             public MaterialPropertyBlock Props;
-        }
-
-        sealed class FallbackPlacement
-        {
-            public Vector3 LocalPos;
-            public Vector3 Normal;
-            public float Yaw;
-            public float Scale;
-            public int StyleIndex;
+            public float MaxDistSq;
         }
 
         sealed class StreamChunk
@@ -265,14 +276,21 @@ namespace ClassicSlimes
         static readonly List<(Vector2 pos, float rad)> _placedRocks = new();
         static SurfaceTriGrid _pathGrid, _stoneGrid, _sandGrid, _trackGrid, _curbGrid;
 
-        // Native grass, flower and pebble instanced styles and static caches.
+        // Sculpted ordinary meadow grass + native SR2 grass / flower / pebble instanced styles + persistent static caches (0 Mat.Track leaks on rebuild!)
         static readonly List<InstancedStyle> _instStyles = new();
+        static readonly Dictionary<string, List<int>> _biomeWideSculpted = new(StringComparer.OrdinalIgnoreCase);
+        static readonly Dictionary<string, List<int>> _biomeTallSculpted = new(StringComparer.OrdinalIgnoreCase);
+        static readonly Dictionary<string, List<int>> _biomeSlopeSculpted = new(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, List<int>> _biomeLargeGrass = new(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, List<int>> _biomeSmallGrass = new(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, List<int>> _biomeFlowers = new(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, Material> _grassMatCache = new(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, Material> _instMatCache = new(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, Material> _fallbackMatCache = new(StringComparer.OrdinalIgnoreCase);
+        static Mesh _meadowWideMesh;
+        static Mesh _meadowTallMesh;
+        static Mesh _meadowSlopeMesh;
+        static Mesh _meadowFallbackDoubleMesh;
         static int _pebbleStyleIdx = -1;
         static int _decoColorPropId;
         static int _cachedDecoColorPropId;
@@ -300,6 +318,8 @@ namespace ClassicSlimes
         public static int TracksideCount { get; private set; }
         public static int BiomeFloraCount { get; private set; }
         public static int TotalGrassPatches { get; private set; }
+        public static int SculptedGrassPatches { get; private set; }
+        public static int NativeGrassPatches { get; private set; }
         public static int BiomeGrassPatches { get; private set; }
         public static int HillsideGrassPatches { get; private set; }
         public static int TotalFlowerPatches { get; private set; }
@@ -336,6 +356,8 @@ namespace ClassicSlimes
             TracksideCount = 0;
             BiomeFloraCount = 0;
             TotalGrassPatches = 0;
+            SculptedGrassPatches = 0;
+            NativeGrassPatches = 0;
             BiomeGrassPatches = 0;
             HillsideGrassPatches = 0;
             TotalFlowerPatches = 0;
@@ -365,6 +387,9 @@ namespace ClassicSlimes
             _ownedMeshes.Clear();
 
             _instStyles.Clear();
+            _biomeWideSculpted.Clear();
+            _biomeTallSculpted.Clear();
+            _biomeSlopeSculpted.Clear();
             _biomeLargeGrass.Clear();
             _biomeSmallGrass.Clear();
             _biomeFlowers.Clear();
@@ -613,7 +638,7 @@ namespace ClassicSlimes
             return $"foliage chunks={GridN}x{GridN} mid={_activeMidChunks}/{nonEmptyMid} near={_activeNearChunks}/{nonEmptyNear}"
                  + $" | t0Trees={Tier0TreeCount} t0Land={Tier0LandmarkCount} trees={Tier0TreeCount + Tier1TreeCount} groves={Tier1GroveCount}"
                  + $" shrubs={Tier1ShrubRockCount} cliffs={Tier1CliffCount} road={RoadsideCount} track={TracksideCount} biomeFlora={BiomeFloraCount} adopted={Tier1AdoptedPropCount}"
-                 + $" | grass={TotalGrassPatches}(bio={BiomeGrassPatches},hill={HillsideGrassPatches}) flowers={TotalFlowerPatches} pebbles={TotalPebblePatches}"
+                 + $" | grass={TotalGrassPatches}(sculpt={SculptedGrassPatches},nat={NativeGrassPatches},bio={BiomeGrassPatches},hill={HillsideGrassPatches}) flowers={TotalFlowerPatches} pebbles={TotalPebblePatches}"
                  + $" instBatches={GrassInstancedBatchCount} staticBatches={GrassStaticBatchCount} ({_grassSourceNote})"
                  + $" | tplOk={_templates.Count} tplRej={_rejectedTemplates.Count}";
         }
@@ -765,16 +790,23 @@ namespace ClassicSlimes
             _frustumPlanes ??= new Il2CppStructArray<Plane>(6);
             GeometryUtility.CalculateFrustumPlanes(cam, _frustumPlanes);
 
+            float lx = d.x;
+            float lz = d.z;
+
             for (int i = 0; i < ChunkCount; i++)
             {
                 var ch = _chunks[i];
                 if (!ch.NearActive || ch.InstancedBatches.Count == 0) continue;
                 if (!GeometryUtility.TestPlanesAABB(_frustumPlanes, ch.WorldBounds)) continue;
 
-                for (int b = 0; b < ch.InstancedBatches.Count; b++)
+                float chunkDistSq = DistSqToChunkXZ(lx, lz, ch);
+                var batches = ch.InstancedBatches;
+                int batchCount = batches.Count;
+                for (int b = 0; b < batchCount; b++)
                 {
-                    var batch = ch.InstancedBatches[b];
-                    if (batch.Mesh == null || batch.Mat == null || batch.Count <= 0) continue;
+                    var batch = batches[b];
+                    if (batch.Count <= 0 || chunkDistSq > batch.MaxDistSq) continue;
+                    if (batch.Mesh == null || batch.Mat == null) continue;
                     Graphics.DrawMeshInstanced(
                         batch.Mesh, 0, batch.Mat, batch.Matrices, batch.Count,
                         batch.Props, ShadowCastingMode.Off, true, 0);
@@ -1275,13 +1307,14 @@ namespace ClassicSlimes
             return false;
         }
 
-        static bool IsBlockedSurfaceForPatch(float lx, float lz, float pathPad, float plazaPad, float trackPad)
+        static bool IsBlockedSurfaceForPatch(float lx, float lz, float pathPad, float plazaPad, float trackPad, float curbPad = -1f, float sandPad = -1f)
         {
             if (_pathGrid != null && _pathGrid.ContainsOrNear(lx, lz, pathPad)) return true;
             if (_stoneGrid != null && _stoneGrid.ContainsOrNear(lx, lz, plazaPad)) return true;
-            if (_sandGrid != null && _sandGrid.ContainsOrNear(lx, lz, plazaPad)) return true;
+            if (_sandGrid != null && _sandGrid.ContainsOrNear(lx, lz, sandPad >= 0f ? sandPad : plazaPad)) return true;
             if (_trackGrid != null && _trackGrid.ContainsOrNear(lx, lz, trackPad)) return true;
-            if (_curbGrid != null && _curbGrid.ContainsOrNear(lx, lz, Mathf.Min(0.45f, Mathf.Max(0.15f, plazaPad * 0.35f)))) return true;
+            float effCurb = curbPad >= 0f ? curbPad : Mathf.Min(0.55f, Mathf.Max(0.20f, plazaPad * 0.45f));
+            if (_curbGrid != null && _curbGrid.ContainsOrNear(lx, lz, effCurb)) return true;
             return false;
         }
 
@@ -1532,10 +1565,28 @@ namespace ClassicSlimes
             _templateHolder.hideFlags = HideFlags.HideAndDontSave;
         }
 
-        static TemplateInfo GetHealthyGadgetTemplate(string decorName, bool isTree, bool keepColliders, bool isLamp = false)
+        static bool ShouldHaveSolidCollider(string nameOrKind, bool isTree, bool isRock, bool isLamp)
+        {
+            if (isTree || isRock || isLamp) return true;
+            string nl = (nameOrKind ?? "").ToLowerInvariant();
+            if (nl.Length == 0) return false;
+            if (nl.Contains("lamp") || nl.Contains("lantern") || nl.Contains("pillar")
+                || nl.Contains("tree") || nl.Contains("palm") || nl.Contains("pine") || nl.Contains("oak") || nl.Contains("bonsai") || nl.Contains("cedar")
+                || nl.Contains("rock") || nl.Contains("boulder") || nl.Contains("cliff") || nl.Contains("mound")
+                || nl.Contains("shroom") || nl.Contains("mushroom")
+                || nl.Contains("shrub") || nl.Contains("bush") || nl.Contains("coral") || nl.Contains("fern"))
+                return true;
+            // Keep flat walk-through wildflowers and grass collider-free
+            if (nl.Contains("flower") || nl.Contains("popp") || nl.Contains("starbloom") || nl.Contains("goldpetal") || nl.Contains("grass"))
+                return false;
+            return false;
+        }
+
+        static TemplateInfo GetHealthyGadgetTemplate(string decorName, bool isTree, bool keepColliders, bool isLamp = false, bool isRock = false)
         {
             if (string.IsNullOrEmpty(decorName) || IsBlacklistedTemplateName(decorName)) return null;
-            string cacheKey = decorName + (keepColliders ? "|C" : "|NC");
+            bool needCol = keepColliders || ShouldHaveSolidCollider(decorName, isTree, isRock, isLamp);
+            string cacheKey = decorName + (needCol ? "|C" : "|NC");
             if (_templates.TryGetValue(cacheKey, out var cached))
                 return cached != null && cached.Prefab != null ? cached : null;
             if (_rejectedTemplates.Contains(decorName)) return null;
@@ -1553,12 +1604,12 @@ namespace ClassicSlimes
                 return null;
             }
 
-            var info = BuildSanitizedTemplate(cacheKey, "gadget:" + decorName, srcPrefab, isTree, keepColliders, isLamp);
+            var info = BuildSanitizedTemplate(cacheKey, "gadget:" + decorName, srcPrefab, isTree, needCol, isLamp, isRock);
             if (info == null) _rejectedTemplates.Add(decorName);
             return info;
         }
 
-        static TemplateInfo BuildSanitizedTemplate(string cacheKey, string sourceTag, GameObject srcPrefab, bool isTree, bool keepColliders, bool isLamp = false)
+        static TemplateInfo BuildSanitizedTemplate(string cacheKey, string sourceTag, GameObject srcPrefab, bool isTree, bool keepColliders, bool isLamp = false, bool isRock = false)
         {
             if (srcPrefab == null) return null;
             EnsureTemplateHolder();
@@ -1581,8 +1632,10 @@ namespace ClassicSlimes
                     return null;
                 }
 
-                // Disable shadow casting on small bushes/flowers for smooth GPU shadow-pass perf
-                if (!isTree && !keepColliders)
+                // Disable shadow casting on bushes/mushrooms/flowers for smooth GPU shadow-pass perf (keep shadows on trees, rocks & lamps)
+                string stl = (sourceTag ?? "").ToLowerInvariant();
+                bool isRockLike = isRock || stl.Contains("rock") || stl.Contains("boulder") || stl.Contains("mound") || stl.Contains("cliff");
+                if (!isTree && !isRockLike && !isLamp)
                 {
                     foreach (var mr in copy.GetComponentsInChildren<MeshRenderer>(true))
                         if (mr != null) mr.shadowCastingMode = ShadowCastingMode.Off;
@@ -1604,6 +1657,13 @@ namespace ClassicSlimes
                     return null;
                 }
 
+                int solidCols = 0;
+                string colNote = "none";
+                if (keepColliders)
+                {
+                    solidCols = EnsureSolidTemplateColliders(copy, sourceTag, isTree, isRockLike, isLamp, minY, maxY, footprintR, out colNote);
+                }
+
                 var info = new TemplateInfo
                 {
                     Key = cacheKey,
@@ -1615,6 +1675,8 @@ namespace ClassicSlimes
                     TrunkCollarY = collarY,
                     FootprintRadius = Mathf.Clamp(footprintR, 0.25f, 4.5f),
                     IsTree = isTree,
+                    SolidColliderCount = solidCols,
+                    ColliderNote = colNote,
                     MatSummary = matSummary,
                 };
                 _templates[cacheKey] = info;
@@ -1628,6 +1690,283 @@ namespace ClassicSlimes
             }
         }
 
+        static bool IsUsableSolidCollider(Collider col)
+        {
+            if (col == null || col.isTrigger) return false;
+            var mc = col.TryCast<MeshCollider>();
+            if (mc != null)
+            {
+                var sm = mc.sharedMesh;
+                return sm != null && sm.vertexCount >= 3;
+            }
+            var bc = col.TryCast<BoxCollider>();
+            if (bc != null)
+            {
+                var sz = bc.size;
+                return sz.x > 0.02f && sz.y > 0.02f && sz.z > 0.02f && sz.x < 24f && sz.y < 36f && sz.z < 24f;
+            }
+            var sc = col.TryCast<SphereCollider>();
+            if (sc != null) return sc.radius > 0.02f && sc.radius < 12f;
+            var cc = col.TryCast<CapsuleCollider>();
+            if (cc != null) return cc.radius > 0.02f && cc.radius < 10f && cc.height > 0.02f;
+            return true;
+        }
+
+        static bool HasUsableSolidColliderInSubtree(GameObject go)
+        {
+            if (go == null) return false;
+            var cols = go.GetComponentsInChildren<Collider>(true);
+            for (int i = 0; i < cols.Length; i++)
+            {
+                if (IsUsableSolidCollider(cols[i])) return true;
+            }
+            return false;
+        }
+
+        static bool IsLocalActiveUpTo(Transform tr, Transform root)
+        {
+            var cur = tr;
+            while (cur != null && cur != root)
+            {
+                if (!cur.gameObject.activeSelf) return false;
+                cur = cur.parent;
+            }
+            return cur == root;
+        }
+
+        static int EnsureSolidTemplateColliders(GameObject root, string sourceTag, bool isTree, bool isRock, bool isLamp,
+            float minY, float maxY, float footprintR, out string colNote)
+        {
+            colNote = "none";
+            if (root == null) return 0;
+
+            int existingCount = 0;
+            var cols = root.GetComponentsInChildren<Collider>(true);
+            for (int i = 0; i < cols.Length; i++)
+            {
+                var c = cols[i];
+                if (!IsUsableSolidCollider(c))
+                {
+                    if (c != null) { try { Object.DestroyImmediate(c); } catch { } }
+                    continue;
+                }
+                // Activate pure collider-holder children that were authored inactive on gadget placement subtrees
+                if (!IsLocalActiveUpTo(c.transform, root.transform))
+                {
+                    bool hasVisualRenderer = c.GetComponentInChildren<MeshRenderer>(true) != null;
+                    if (!hasVisualRenderer)
+                    {
+                        var cur = c.transform;
+                        while (cur != null && cur != root.transform)
+                        {
+                            cur.gameObject.SetActive(true);
+                            cur = cur.parent;
+                        }
+                    }
+                    else
+                    {
+                        continue;
+                    }
+                }
+                c.enabled = true;
+                c.gameObject.layer = 0;
+                existingCount++;
+            }
+
+            if (existingCount > 0)
+            {
+                colNote = "native";
+                return existingCount;
+            }
+
+            // Visual-only prefab with 0 solid colliders: measure accurate LOD0 local bounds and synthesize solid layer-0 collider(s)!
+            var rootInv = root.transform.worldToLocalMatrix;
+            var filters = root.GetComponentsInChildren<MeshFilter>(true);
+            Vector3 bMin = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+            Vector3 bMax = new Vector3(float.MinValue, float.MinValue, float.MinValue);
+            MeshFilter bestReadableMf = null;
+            int bestReadableVerts = 0;
+
+            for (int i = 0; i < filters.Length; i++)
+            {
+                var mf = filters[i];
+                if (mf == null || mf.sharedMesh == null) continue;
+                var mr = mf.GetComponent<MeshRenderer>();
+                if (mr == null || !mr.enabled) continue;
+                string nl = mf.gameObject.name.ToLowerInvariant();
+                if (nl.Contains("lod1") || nl.Contains("lod2") || nl.Contains("lod3") || nl.Contains("billboard")) continue;
+                if (IsHelperGlowSubmesh(mr, nl)) continue;
+
+                var mesh = mf.sharedMesh;
+                var mb = mesh.bounds;
+                var m = rootInv * mf.transform.localToWorldMatrix;
+                for (int c = 0; c < 8; c++)
+                {
+                    var corner = mb.center + Vector3.Scale(mb.extents, new Vector3(
+                        (c & 1) == 0 ? -1f : 1f,
+                        (c & 2) == 0 ? -1f : 1f,
+                        (c & 4) == 0 ? -1f : 1f));
+                    var lp = m.MultiplyPoint3x4(corner);
+                    if (lp.x < bMin.x) bMin.x = lp.x; if (lp.x > bMax.x) bMax.x = lp.x;
+                    if (lp.y < bMin.y) bMin.y = lp.y; if (lp.y > bMax.y) bMax.y = lp.y;
+                    if (lp.z < bMin.z) bMin.z = lp.z; if (lp.z > bMax.z) bMax.z = lp.z;
+                }
+
+                try
+                {
+                    if (mesh.isReadable && mesh.vertexCount >= 3 && mesh.vertexCount > bestReadableVerts && mesh.triangles.Length <= 36000)
+                    {
+                        bestReadableMf = mf;
+                        bestReadableVerts = mesh.vertexCount;
+                    }
+                }
+                catch { }
+            }
+
+            if (bMin.y > bMax.y)
+            {
+                bMin = new Vector3(-footprintR, minY, -footprintR);
+                bMax = new Vector3(footprintR, maxY, footprintR);
+            }
+
+            float cx = (bMin.x + bMax.x) * 0.5f;
+            float cz = (bMin.z + bMax.z) * 0.5f;
+            float h = Mathf.Max(0.40f, bMax.y - bMin.y);
+            float rx = Mathf.Max(0.25f, (bMax.x - bMin.x) * 0.5f);
+            float rz = Mathf.Max(0.25f, (bMax.z - bMin.z) * 0.5f);
+            float extR = (rx + rz) * 0.5f;
+            string sl = (sourceTag ?? "").ToLowerInvariant();
+            bool isShroom = sl.Contains("shroom") || sl.Contains("mushroom");
+
+            // Use an exact MeshCollider ONLY when the mesh is CPU-readable (Unity cannot cook non-readable asset-bundle meshes at runtime!)
+            if (bestReadableMf != null && (isRock || isShroom) && !isTree)
+            {
+                try
+                {
+                    var mc = bestReadableMf.gameObject.AddComponent<MeshCollider>();
+                    mc.sharedMesh = bestReadableMf.sharedMesh;
+                    mc.convex = false;
+                    mc.isTrigger = false;
+                    mc.enabled = true;
+                    bestReadableMf.gameObject.layer = 0;
+                    colNote = "synth:mesh";
+                    return 1;
+                }
+                catch { }
+            }
+
+            GameObject MakeColChild(string childName)
+            {
+                var cg = new GameObject(childName);
+                cg.layer = 0;
+                cg.transform.SetParent(root.transform, false);
+                cg.transform.localPosition = Vector3.zero;
+                cg.transform.localRotation = Quaternion.identity;
+                cg.transform.localScale = Vector3.one;
+                return cg;
+            }
+
+            if (isTree)
+            {
+                int count = 0;
+                float trunkR = Mathf.Clamp(footprintR * 0.44f, 0.34f, 1.35f);
+                float trunkH = Mathf.Clamp(h * 0.78f, Mathf.Max(trunkR * 2.1f, 2.0f), Mathf.Max(trunkR * 2.1f, h));
+                var trunkGo = MakeColChild("AutoCol_Trunk");
+                var cap = trunkGo.AddComponent<CapsuleCollider>();
+                cap.direction = 1;
+                cap.radius = trunkR;
+                cap.height = trunkH;
+                cap.center = new Vector3(cx, bMin.y + trunkH * 0.5f, cz);
+                cap.isTrigger = false;
+                count++;
+
+                if (h <= 8.5f && extR >= 0.85f)
+                {
+                    var crownGo = MakeColChild("AutoCol_Crown");
+                    var sph = crownGo.AddComponent<SphereCollider>();
+                    sph.radius = Mathf.Clamp(extR * 0.52f, 0.55f, 2.10f);
+                    sph.center = new Vector3(cx, bMin.y + h * 0.72f, cz);
+                    sph.isTrigger = false;
+                    count++;
+                }
+                colNote = count > 1 ? "synth:trunk+crown" : "synth:trunk";
+                return count;
+            }
+
+            if (isShroom)
+            {
+                float stemR = Mathf.Clamp(extR * 0.32f, 0.24f, 0.90f);
+                float stemH = Mathf.Max(stemR * 2.05f, h * 0.82f);
+                var stemGo = MakeColChild("AutoCol_ShroomStem");
+                var stem = stemGo.AddComponent<CapsuleCollider>();
+                stem.direction = 1;
+                stem.radius = stemR;
+                stem.height = stemH;
+                stem.center = new Vector3(cx, bMin.y + stemH * 0.48f, cz);
+                stem.isTrigger = false;
+
+                float capH = Mathf.Clamp(h * 0.24f, 0.28f, 1.05f);
+                var capGo = MakeColChild("AutoCol_ShroomCap");
+                var cap = capGo.AddComponent<BoxCollider>();
+                cap.size = new Vector3(Mathf.Clamp(rx * 1.48f, 0.65f, 3.80f), capH, Mathf.Clamp(rz * 1.48f, 0.65f, 3.80f));
+                cap.center = new Vector3(cx, bMax.y - capH * 0.55f, cz);
+                cap.isTrigger = false;
+                colNote = "synth:shroom";
+                return 2;
+            }
+
+            if (isLamp)
+            {
+                float lampR = Mathf.Clamp(footprintR * 0.48f, 0.26f, 0.90f);
+                float lampH = Mathf.Max(lampR * 2.1f, h * 0.92f);
+                var lampGo = MakeColChild("AutoCol_Lamp");
+                var cap = lampGo.AddComponent<CapsuleCollider>();
+                cap.direction = 1;
+                cap.radius = lampR;
+                cap.height = lampH;
+                cap.center = new Vector3(cx, bMin.y + lampH * 0.5f, cz);
+                cap.isTrigger = false;
+                colNote = "synth:lamp";
+                return 1;
+            }
+
+            if (isRock)
+            {
+                var rockGo = MakeColChild("AutoCol_Rock");
+                var sph = rockGo.AddComponent<SphereCollider>();
+                sph.radius = Mathf.Clamp(Mathf.Min(extR * 0.78f, h * 0.52f), 0.38f, 3.20f);
+                sph.center = new Vector3(cx, bMin.y + h * 0.46f, cz);
+                sph.isTrigger = false;
+                colNote = "synth:rock";
+                return 1;
+            }
+
+            // 3D Bushes, woody shrubs, reef bushes & corals: solid fitted Sphere/Capsule volume on layer 0
+            var bushGo = MakeColChild("AutoCol_Bush");
+            if (h > extR * 1.55f)
+            {
+                float br = Mathf.Clamp(extR * 0.68f, 0.35f, 1.45f);
+                float bh = Mathf.Max(br * 2.05f, h * 0.85f);
+                var bc = bushGo.AddComponent<CapsuleCollider>();
+                bc.direction = 1;
+                bc.radius = br;
+                bc.height = bh;
+                bc.center = new Vector3(cx, bMin.y + bh * 0.5f, cz);
+                bc.isTrigger = false;
+                colNote = "synth:bushCap";
+            }
+            else
+            {
+                float br = Mathf.Clamp(Mathf.Min(extR * 0.72f, h * 0.48f), 0.38f, 1.65f);
+                var bs = bushGo.AddComponent<SphereCollider>();
+                bs.radius = br;
+                bs.center = new Vector3(cx, bMin.y + Mathf.Clamp(h * 0.44f, 0.34f, 1.45f), cz);
+                bs.isTrigger = false;
+                colNote = "synth:bushSph";
+            }
+            return 1;
+        }
+
         static void StripNonVisualComponents(GameObject root, bool keepSolidColliders)
         {
             if (root == null) return;
@@ -1639,14 +1978,41 @@ namespace ClassicSlimes
                 var go = tr.gameObject;
                 int layer = go.layer;
                 string nl = go.name.ToLowerInvariant();
-                if (layer == Layers.EnvironmentInteraction || layer == Layers.GadgetPlacement
+
+                // Pure trigger/interaction/VFX helpers never hold solid physics colliders -> always strip
+                bool isPureNonSolidHelper = layer == Layers.EnvironmentInteraction
                     || layer == Layers.ActorTrigger || layer == Layers.VacCone || layer == Layers.UI3DElements
                     || nl.Contains("envint") || nl.Contains("environment interaction") || nl.Contains("interactionrenderer")
-                    || nl.Contains("blocker") || nl.Contains("footprint") || nl.Contains("placement")
                     || nl.Contains("preview") || nl.Contains("overlay") || nl.Contains("trigger") || nl.Contains("gadgetsite")
-                    || nl.Contains("spawnjoint") || nl.Contains("shadowproxy"))
+                    || nl.Contains("spawnjoint") || nl.Contains("shadowproxy");
+                if (isPureNonSolidHelper)
                 {
                     try { Object.DestroyImmediate(go); } catch { }
+                    continue;
+                }
+
+                // GadgetPlacement / *blocker* / *placement* / *footprint* children often hold the ONLY solid Collider on SR2 decor prefabs!
+                bool isPlacementOrBlocker = layer == Layers.GadgetPlacement
+                    || nl.Contains("blocker") || nl.Contains("footprint") || nl.Contains("placement");
+                if (isPlacementOrBlocker)
+                {
+                    if (keepSolidColliders && HasUsableSolidColliderInSubtree(go))
+                    {
+                        // Preserve solid physics collider(s), move to Default layer 0, and strip any gizmo/blocker debug renderer directly on helper nodes
+                        bool isHelperName = nl.Contains("blocker") || nl.Contains("footprint") || nl.Contains("placement") || nl.Contains("collider");
+                        if (isHelperName)
+                        {
+                            var helperMr = go.GetComponent<MeshRenderer>();
+                            if (helperMr != null) { try { Object.DestroyImmediate(helperMr); } catch { } }
+                            var helperMf = go.GetComponent<MeshFilter>();
+                            if (helperMf != null) { try { Object.DestroyImmediate(helperMf); } catch { } }
+                        }
+                        go.layer = 0;
+                    }
+                    else
+                    {
+                        try { Object.DestroyImmediate(go); } catch { }
+                    }
                 }
             }
 
@@ -1671,8 +2037,15 @@ namespace ClassicSlimes
                 var col = c.TryCast<Collider>();
                 if (col != null)
                 {
-                    if (!keepSolidColliders || col.isTrigger)
+                    if (!keepSolidColliders || !IsUsableSolidCollider(col))
+                    {
                         try { Object.DestroyImmediate(col); } catch { }
+                    }
+                    else
+                    {
+                        col.enabled = true;
+                        col.gameObject.layer = 0;
+                    }
                     continue;
                 }
                 string tn = "";
@@ -2149,7 +2522,8 @@ namespace ClassicSlimes
                     bool isRock = categoryHint == "rock";
                     bool isLamp = categoryHint == "lamp";
 
-                    var info = BuildSanitizedTemplate(cacheKey, "scene:" + clean, candidate, isTree, isTree || isRock || isLamp, isLamp);
+                    bool keepSolid = isTree || isBush || isRock || isLamp || ShouldHaveSolidCollider(clean, isTree, isRock, isLamp);
+                    var info = BuildSanitizedTemplate(cacheKey, "scene:" + clean, candidate, isTree, keepSolid, isLamp, isRock);
                     if (info == null) return;
 
                     if (isHero && _heroTreeTpl == null) _heroTreeTpl = info;
@@ -2246,9 +2620,9 @@ namespace ClassicSlimes
             bool isTree = k.Contains("tree") || k.Contains("palm") || k.Contains("cypress") || k.Contains("pine") || k.Contains("oak");
             bool isRock = k.Contains("rock") || k.Contains("boulder") || k.Contains("cliff") || k.Contains("pillar") || k.Contains("stone");
             bool isLantern = k.Contains("lantern") || k.Contains("lamp") || k.Contains("waypost");
-            bool isCoral = k.Contains("coral") || k.Contains("reef") || k.Contains("shroom");
+            bool isCoral = k.Contains("coral") || k.Contains("reef") || k.Contains("shroom") || k.Contains("mushroom");
             bool isWoodyShrub = k == "woody_shrub";
-            bool keepCol = isTree || isRock || isLantern;
+            bool keepCol = isTree || isRock || isLantern || isWoodyShrub || isCoral || ShouldHaveSolidCollider(k, isTree, isRock, isLantern);
 
             // For trees, weave iconic broad-rooted live ConservatoryFields trees (fieldsHeroTree01, fieldsTreeBonsai01..04)
             // directly alongside verified broad-rooted biome GadgetDefinitions (0 FieldsTree01/02/03 teardrops or spire cypresses!)
@@ -2272,7 +2646,7 @@ namespace ClassicSlimes
                     wPool = HealthyWoodyShrubPools["cove"];
                 for (int t = 0; t < wPool.Length; t++)
                 {
-                    var wi = GetHealthyGadgetTemplate(wPool[(Math.Abs(seedIndex) + t) % wPool.Length], false, false, false);
+                    var wi = GetHealthyGadgetTemplate(wPool[(Math.Abs(seedIndex) + t) % wPool.Length], false, true, false, false);
                     if (wi != null) return wi;
                 }
                 if (_sceneBushes.Count > 0) return _sceneBushes[Math.Abs(seedIndex) % _sceneBushes.Count];
@@ -2291,7 +2665,8 @@ namespace ClassicSlimes
                     && el != "grass" && el != "coral" && el != "cliff_boulder" && el != "cliff_rock"
                     && el != "roadside" && el != "shrub" && el != "flower")
                 {
-                    var ex = GetHealthyGadgetTemplate(explicitName, isTree, keepCol, isLantern);
+                    bool exKeepCol = ShouldHaveSolidCollider(explicitName, isTree, isRock, isLantern);
+                    var ex = GetHealthyGadgetTemplate(explicitName, isTree, exKeepCol, isLantern, isRock);
                     if (ex != null) return ex;
                 }
             }
@@ -2308,7 +2683,10 @@ namespace ClassicSlimes
 
             for (int t = 0; t < pool.Length; t++)
             {
-                var info = GetHealthyGadgetTemplate(pool[(Math.Abs(seedIndex) + t) % pool.Length], isTree, keepCol, isLantern);
+                string itemName = pool[(Math.Abs(seedIndex) + t) % pool.Length];
+                // Decide solid collision per actual prefab (solid for trees/mushrooms/shrubs/bushes/corals/rocks/lamps; walk-through for flat wildflowers!)
+                bool itemKeepCol = ShouldHaveSolidCollider(itemName, isTree, isRock, isLantern);
+                var info = GetHealthyGadgetTemplate(itemName, isTree, itemKeepCol, isLantern, isRock);
                 if (info != null) return info;
             }
 
@@ -3207,17 +3585,315 @@ namespace ClassicSlimes
             }
         }
 
-        // ------------------------------------------------------------------ native SR2 3D grass, wildflower & pebble harvester
+        // ------------------------------------------------------------------ sculpted ordinary meadow grass meshes & native SR2 grass/flower/pebble harvester
+
+        static void EnsureSculptedMeadowMeshes()
+        {
+            // Three organic multi-blade ordinary meadow grass patch meshes (22-32 curved tapered blades each,
+            // 0.84..1.32 m base width, 0.38..0.90 m height, deep root skirts so 0 blades hover on hillsides,
+            // upward-blended stylized HDRP normals for soft sunlit meadow shading with 0 dark backfaces,
+            // and root-to-tip vertex color sway gradients for native SR2 wind & player pushdown).
+            if (_meadowWideMesh == null)
+                _meadowWideMesh = BuildMeadowPatchMesh("ClassicMeadow_WideCarpet", 32, 0.66f, 0.38f, 0.86f, 0.032f, 0.050f, 0.06f, 141101, false);
+            if (_meadowTallMesh == null)
+                _meadowTallMesh = BuildMeadowPatchMesh("ClassicMeadow_TallPlume", 26, 0.54f, 0.44f, 0.90f, 0.028f, 0.044f, 0.06f, 141207, false);
+            if (_meadowSlopeMesh == null)
+                _meadowSlopeMesh = BuildMeadowPatchMesh("ClassicMeadow_SlopePatch", 22, 0.42f, 0.38f, 0.76f, 0.030f, 0.048f, 0.08f, 141313, false);
+        }
+
+        static Mesh BuildMeadowPatchMesh(string meshName, int bladeCount, float patchRadius,
+            float minH, float maxH, float minHalfW, float maxHalfW, float rootSkirt, int seed, bool doubleSided)
+        {
+            var rng = new System.Random(seed);
+            int vertsPerBlade = doubleSided ? 18 : 9;
+            int trisPerBlade = doubleSided ? 42 : 21;
+            var verts = new List<Vector3>(bladeCount * vertsPerBlade);
+            var nrms = new List<Vector3>(bladeCount * vertsPerBlade);
+            var uvs = new List<Vector2>(bladeCount * vertsPerBlade);
+            var cols = new List<Color>(bladeCount * vertsPerBlade);
+            var tris = new List<int>(bladeCount * trisPerBlade);
+
+            // Organic sub-tuft centers (1 near center + 3..4 naturally staggered outer sub-tufts) so patches
+            // read as continuous, natural multi-tuft meadow grass rather than stiff rings or geometric stars.
+            int tuftCount = bladeCount >= 28 ? 5 : (bladeCount >= 24 ? 4 : 3);
+            var tuftCenters = new Vector2[tuftCount];
+            tuftCenters[0] = new Vector2((float)(rng.NextDouble() - 0.5) * patchRadius * 0.22f,
+                                         (float)(rng.NextDouble() - 0.5) * patchRadius * 0.22f);
+            float baseAng = (float)(rng.NextDouble() * Math.PI * 2.0);
+            for (int t = 1; t < tuftCount; t++)
+            {
+                float a = baseAng + (t - 1) * (Mathf.PI * 2f / (tuftCount - 1)) + (float)(rng.NextDouble() - 0.5) * 0.55f;
+                float r = patchRadius * (0.42f + (float)rng.NextDouble() * 0.34f);
+                tuftCenters[t] = new Vector2(Mathf.Cos(a) * r, Mathf.Sin(a) * r);
+            }
+
+            // Gentle prevailing breeze direction shared subtly within each patch for cohesive sweeping grass flow
+            Vector3 breezeDir = new Vector3(0.86f, 0f, 0.51f);
+            float[] rowT = { 0.00f, 0.25f, 0.54f, 0.80f };
+            float[] rowW = { 1.00f, 0.86f, 0.60f, 0.29f };
+            float[] rowL = { 0.00f, 0.09f, 0.30f, 0.64f };
+
+            for (int b = 0; b < bladeCount; b++)
+            {
+                Vector2 rootXZ;
+                Vector2 tuftOrigin;
+                if (b < (bladeCount * 7) / 10)
+                {
+                    int ti = b % tuftCount;
+                    tuftOrigin = tuftCenters[ti];
+                    float jr = patchRadius * (0.04f + 0.28f * Mathf.Sqrt((float)rng.NextDouble()));
+                    float ja = (float)(rng.NextDouble() * Math.PI * 2.0);
+                    rootXZ = tuftOrigin + new Vector2(Mathf.Cos(ja) * jr, Mathf.Sin(ja) * jr);
+                }
+                else
+                {
+                    // Uniform disk fill blades bridge gaps between sub-tufts for seamless meadow density
+                    float fr = patchRadius * (0.14f + 0.84f * Mathf.Sqrt((float)rng.NextDouble()));
+                    float fa = b * 2.3999632f + (float)(rng.NextDouble() * 0.45);
+                    rootXZ = new Vector2(Mathf.Cos(fa) * fr, Mathf.Sin(fa) * fr);
+                    tuftOrigin = Vector2.zero;
+                }
+
+                // Clamp inside patchRadius cleanly
+                float rootMag = rootXZ.magnitude;
+                if (rootMag > patchRadius) rootXZ *= (patchRadius / rootMag);
+                Vector3 root = new Vector3(rootXZ.x, 0f, rootXZ.y);
+
+                // Stratified natural blade heights: tall arching hero blades + dense mid layer + low under-blades
+                float tierRoll = (b + 0.37f) / bladeCount;
+                float hFrac;
+                if (tierRoll < 0.28f) hFrac = 0.0f + (float)rng.NextDouble() * 0.34f;       // low lush under-layer
+                else if (tierRoll < 0.72f) hFrac = 0.30f + (float)rng.NextDouble() * 0.42f; // mid meadow body
+                else hFrac = 0.68f + (float)rng.NextDouble() * 0.32f;                       // tall sweeping plumes
+                float h = Mathf.Lerp(minH, maxH, hFrac);
+
+                // Slightly slimmer tall blades, fuller low blades — authentic ordinary meadow grass proportions
+                float hw = Mathf.Lerp(maxHalfW, minHalfW, hFrac * 0.65f) * (0.86f + (float)rng.NextDouble() * 0.28f);
+
+                // Fan organically outward from local sub-tuft + random azimuth + gentle wind bias
+                Vector2 outV = rootXZ - tuftOrigin;
+                float outAng = outV.sqrMagnitude > 1e-4f
+                    ? Mathf.Atan2(outV.y, outV.x)
+                    : (float)(rng.NextDouble() * Math.PI * 2.0);
+                float randAng = (float)(rng.NextDouble() * Math.PI * 2.0);
+                float ang = outAng + Mathf.DeltaAngle(outAng * Mathf.Rad2Deg, randAng * Mathf.Rad2Deg) * Mathf.Deg2Rad * 0.48f;
+
+                Vector3 rawDir = new Vector3(Mathf.Cos(ang), 0f, Mathf.Sin(ang));
+                Vector3 archDir = (rawDir + breezeDir * (0.14f + 0.14f * hFrac)).normalized;
+                Vector3 side = new Vector3(-archDir.z, 0f, archDir.x);
+
+                // Subtle 3D cross-blade orientation twist so blades read with volume from every camera angle
+                float twistAng = ((float)rng.NextDouble() - 0.5f) * 0.52f;
+                Vector3 bladeSide = (side * Mathf.Cos(twistAng) + archDir * Mathf.Sin(twistAng)).normalized;
+                Vector3 bladeFace = Vector3.Cross(Vector3.up, bladeSide).normalized;
+
+                float lean = h * (0.24f + (float)rng.NextDouble() * 0.34f);
+                float curl = ((float)rng.NextDouble() - 0.5f) * 0.14f * h;
+                // Gentle radial dome normal from patch center keeps whole patch lit like a cohesive velvety meadow
+                Vector3 radialDome = rootMag > 0.02f ? new Vector3(rootXZ.x / patchRadius, 0f, rootXZ.y / patchRadius) : Vector3.zero;
+                float tipDroop = lean > h * 0.42f ? (lean - h * 0.42f) * 0.24f : 0f;
+
+                void EmitBladeSide(bool flipBack)
+                {
+                    int bi = verts.Count;
+                    float faceSign = flipBack ? -1f : 1f;
+                    for (int r = 0; r < 4; r++)
+                    {
+                        float t = rowT[r];
+                        float y = (r == 0) ? -rootSkirt : (h * t);
+                        Vector3 center = root + Vector3.up * y
+                            + archDir * (lean * rowL[r])
+                            + bladeSide * (curl * t * t);
+                        float w = hw * rowW[r];
+
+                        // Upward-blended stylized HDRP normal: 80-86% skyward so sunlit meadows glow softly with 0 harsh dark backfaces
+                        float upBias = Mathf.Lerp(0.84f, 0.74f, t);
+                        Vector3 n = (Vector3.up * upBias + radialDome * 0.18f + (bladeFace * faceSign) * (0.12f * (1f - t * 0.4f)) + archDir * (0.12f * t)).normalized;
+
+                        // Vertex color drives SR2 native wind sway (_usevertexcolorforsway = 1): strictly 0 at root, parabolic ramp to tip!
+                        float sway = (r == 0) ? 0f : Mathf.Pow(t, 1.45f);
+                        Color vc = new Color(sway, sway, sway, sway);
+
+                        verts.Add(center - bladeSide * w);
+                        verts.Add(center + bladeSide * w);
+                        nrms.Add(n);
+                        nrms.Add(n);
+                        uvs.Add(new Vector2(0.02f, t));
+                        uvs.Add(new Vector2(0.98f, t));
+                        cols.Add(vc);
+                        cols.Add(vc);
+                    }
+
+                    Vector3 tipPos = root + Vector3.up * (h - tipDroop) + archDir * lean + bladeSide * curl;
+                    Vector3 tipNrm = (Vector3.up * 0.72f + radialDome * 0.18f + archDir * 0.24f + (bladeFace * faceSign) * 0.08f).normalized;
+                    verts.Add(tipPos);
+                    nrms.Add(tipNrm);
+                    uvs.Add(new Vector2(0.50f, 1.00f));
+                    cols.Add(Color.white);
+
+                    if (!flipBack)
+                    {
+                        for (int r = 0; r < 3; r++)
+                        {
+                            int a = bi + r * 2;
+                            tris.Add(a + 0); tris.Add(a + 2); tris.Add(a + 1);
+                            tris.Add(a + 1); tris.Add(a + 2); tris.Add(a + 3);
+                        }
+                        tris.Add(bi + 6); tris.Add(bi + 8); tris.Add(bi + 7);
+                    }
+                    else
+                    {
+                        for (int r = 0; r < 3; r++)
+                        {
+                            int a = bi + r * 2;
+                            tris.Add(a + 0); tris.Add(a + 1); tris.Add(a + 2);
+                            tris.Add(a + 1); tris.Add(a + 3); tris.Add(a + 2);
+                        }
+                        tris.Add(bi + 6); tris.Add(bi + 7); tris.Add(bi + 8);
+                    }
+                }
+
+                EmitBladeSide(false);
+                if (doubleSided) EmitBladeSide(true);
+            }
+
+            var mesh = new Mesh { name = meshName };
+            mesh.vertices = verts.ToArray();
+            mesh.normals = nrms.ToArray();
+            mesh.uv = uvs.ToArray();
+            mesh.colors = cols.ToArray();
+            mesh.triangles = tris.ToArray();
+            mesh.RecalculateBounds();
+            // Expand bounds slightly for GPU wind sway headroom so camera frustum culling never pops swaying edge blades
+            var bnd = mesh.bounds;
+            bnd.Expand(new Vector3(0.45f, 0.45f, 0.45f));
+            mesh.bounds = bnd;
+            mesh.RecalculateTangents();
+            mesh.UploadMeshData(true);
+            mesh.hideFlags = HideFlags.HideAndDontSave;
+            Object.DontDestroyOnLoad(mesh);
+            return mesh;
+        }
+
+        static Texture2D BuildMeadowBladeTex()
+        {
+            // 128x128 solid-alpha (alpha = 1.0 everywhere so 3D tapered blades never alpha-clip thin at 100+ m!)
+            // painterly grass blade shading map: darker grounded root AO -> lush mid body -> sunlit tip + subtle central midrib!
+            var tex = Gfx.Generated("ClassicMeadow_BladeTex", 128, 128, (x, y) =>
+            {
+                float u = (x + 0.5f) / 128f;
+                float v = (y + 0.5f) / 128f;
+                float edgeDist = Mathf.Abs(u - 0.5f) * 2f; // 0 at midrib, 1 at edge
+
+                // Smooth root-to-tip ambient occlusion & sunlight ramp (never muddy dark, never washed-out white)
+                float rootAo = Mathf.Lerp(0.68f, 1.00f, Mathf.Pow(v, 0.62f));
+                float midrib = Mathf.Exp(-edgeDist * edgeDist * 14f) * 0.055f * (0.35f + 0.65f * v);
+                float edgeShade = -edgeDist * edgeDist * 0.055f;
+                float grain = Mathf.Sin(u * 25.1327f) * 0.012f;
+
+                float r = Mathf.Clamp01(rootAo * Mathf.Lerp(0.88f, 1.00f, v) + midrib + edgeShade + grain);
+                float g = Mathf.Clamp01(rootAo * Mathf.Lerp(0.95f, 1.00f, v) + midrib + edgeShade + grain);
+                float b = Mathf.Clamp01(rootAo * Mathf.Lerp(0.84f, 0.94f, v) + midrib * 0.6f + edgeShade);
+                return new Color(r, g, b, 1f);
+            }, false);
+            tex.wrapMode = TextureWrapMode.Clamp;
+            tex.anisoLevel = 4;
+            return tex;
+        }
+
+        static Texture2D BuildBiomeOverlayTex(string key, Color baseCol, Color sunlitCol, Color deepCol, int seed)
+        {
+            // Seamless 128x128 tileable painterly world-space grass overlay for SR2's Grass TopOverlay shader
+            var tex = Gfx.Generated(key, 128, 128, (x, y) =>
+            {
+                float fx = x / 128f;
+                float fy = y / 128f;
+                float n1 = TileValueNoise(fx * 4f, fy * 4f, 4, seed);
+                float n2 = TileValueNoise(fx * 8f, fy * 8f, 8, seed + 19);
+                float n3 = TileValueNoise(fx * 16f, fy * 16f, 16, seed + 47);
+                float m = n1 * 0.58f + n2 * 0.28f + n3 * 0.14f;
+                Color c = m < 0.45f
+                    ? Color.Lerp(deepCol, baseCol, m / 0.45f)
+                    : Color.Lerp(baseCol, sunlitCol, (m - 0.45f) / 0.55f);
+                c.a = 1f;
+                return c;
+            }, false);
+            tex.wrapMode = TextureWrapMode.Repeat;
+            tex.anisoLevel = 4;
+            return tex;
+        }
+
+        static float TileValueNoise(float x, float y, int period, int seed)
+        {
+            int xi = Mathf.FloorToInt(x), yi = Mathf.FloorToInt(y);
+            float fx = x - xi, fy = y - yi;
+            fx = fx * fx * (3f - 2f * fx);
+            fy = fy * fy * (3f - 2f * fy);
+            int x0 = ((xi % period) + period) % period, y0 = ((yi % period) + period) % period;
+            int x1 = (x0 + 1) % period, y1 = (y0 + 1) % period;
+            float a = Hash2(x0 + seed * 17, y0 + seed * 31);
+            float b = Hash2(x1 + seed * 17, y0 + seed * 31);
+            float c = Hash2(x0 + seed * 17, y1 + seed * 31);
+            float d = Hash2(x1 + seed * 17, y1 + seed * 31);
+            return Mathf.Lerp(Mathf.Lerp(a, b, fx), Mathf.Lerp(c, d, fx), fy);
+        }
+
+        static Material GetOrCreateSculptedMeadowMat(string cacheKey, Texture2D customOverlay, Color sssColor, float topDetailMask)
+        {
+            if (_grassMatCache.TryGetValue(cacheKey, out var cached) && cached != null && IsHealthyMaterial(cached))
+                return cached;
+
+            var src = Mat.Find("objFieldsGrass_Green");
+            if (src == null || !IsHealthyMaterial(src)) return null;
+
+            var clone = new Material(src)
+            {
+                name = "ClassicSlimes_" + cacheKey,
+                hideFlags = HideFlags.DontUnloadUnusedAsset,
+            };
+            try { clone.enableInstancing = true; } catch { }
+            // Keep exact compiled SR/AMP/Paintlight/StaticUV/Grass TopOverlay keyword set (proven non-magenta on Yellow/Rainbow/GreenInst!)
+            clone.Kw("_DEPTHOFFSET_ON", false);
+            clone.Kw("_CONSERVATIVE_DEPTH_OFFSET", false);
+            clone.Flt("_DepthOffsetEnable", 0f);
+            clone.Flt("_ConservativeDepthOffsetEnable", 0f);
+            clone.Flt("_IgnoreDistanceFade", 1f);
+            clone.Flt("_atlasSize", 1f);
+            clone.Flt("_AlphaClipThreshold", 0.25f);
+            clone.Tx("_MainTex", BuildMeadowBladeTex());
+            if (clone.HasProperty("_MainTex"))
+            {
+                clone.SetTextureScale("_MainTex", Vector2.one);
+                clone.SetTextureOffset("_MainTex", Vector2.zero);
+            }
+            if (customOverlay != null) clone.Tx("_TopOverlay", customOverlay);
+            clone.Flt("_TopOverlayDetailMask", topDetailMask);
+            clone.Col("_SSSColor", sssColor);
+            clone.Flt("_SSSBaseIntensity", 0.36f);
+            clone.Flt("_SSSNearSunBoostIntensity", 0.94f);
+            clone.Flt("_LeafSwayStrength", 0.65f);
+            clone.Flt("_BendStrength", 4.2f);
+            clone.Flt("_GrassPushdownStrength", 0.80f);
+            Visuals.Mats[cacheKey] = clone;
+            Mat.Track(clone);
+            _grassMatCache[cacheKey] = clone;
+            return clone;
+        }
 
         static void HarvestNativeGrassAndFlowers()
         {
             _instStyles.Clear();
+            _biomeWideSculpted.Clear();
+            _biomeTallSculpted.Clear();
+            _biomeSlopeSculpted.Clear();
             _biomeLargeGrass.Clear();
             _biomeSmallGrass.Clear();
             _biomeFlowers.Clear();
             _pebbleStyleIdx = -1;
             _decoColorPropId = 0;
             _decoUseColorMpb = false;
+
+            EnsureSculptedMeadowMeshes();
 
             var meshByName = new Dictionary<string, Mesh>(StringComparer.OrdinalIgnoreCase);
             int decoManagersFound = 0;
@@ -3311,10 +3987,6 @@ namespace ClassicSlimes
                     var m = Mat.Find(n);
                     if (m == null || !IsHealthyMaterial(m)) continue;
 
-                    // Clone once & cache statically so rebuilds/reloads never leak Mat.Track entries!
-                    // Safely disable _DEPTHOFFSET_ON (which z-culled low grass blades on slopes on Green/Blue/Purple,
-                    // while verified compiled variant without _DEPTHOFFSET_ON already ships on objFieldsGrass_Yellow & Rainbow!)
-                    // and set _IgnoreDistanceFade = 1 so grass stays crisp out to the full <=125 m Tier-2 streaming distance!
                     var clone = new Material(m)
                     {
                         name = "ClassicSlimes_GrassInst_" + n,
@@ -3326,7 +3998,7 @@ namespace ClassicSlimes
                     clone.Flt("_DepthOffsetEnable", 0f);
                     clone.Flt("_ConservativeDepthOffsetEnable", 0f);
                     clone.Flt("_IgnoreDistanceFade", 1f);
-                    clone.Flt("_GrassPushdownStrength", 0.75f);
+                    clone.Flt("_GrassPushdownStrength", 0.78f);
                     Visuals.Mats["GrassInst_" + n] = clone;
                     Mat.Track(clone);
                     _grassMatCache[n] = clone;
@@ -3358,25 +4030,45 @@ namespace ClassicSlimes
                 return null;
             }
 
-            // Verified native grass clump meshes (all m_IsReadable=False, GPU-instanced via DrawMeshInstanced!)
+            // Build 3 sculpted ordinary meadow grass materials on SR2's native Grass TopOverlay shader (wind + SSS + pushdown + GPU instancing!):
+            //   1. MeadowBlade_Green : rich sunlit SR2 meadow green (native envFieldsGrass_Green overlay!)
+            //   2. MeadowBlade_Warm  : sunlit spring-lime / golden-olive meadow harmony (Quantum Ruins, sunlit Cove/Rad crests)
+            //   3. MeadowBlade_Mint  : fresh emerald-mint / sage meadow harmony (Glitch Gorge, Canyon Track, Crystal Peak slopes)
+            var matMeadowGreen = GetOrCreateSculptedMeadowMat("MeadowBlade_Green", null, new Color(0.24f, 0.72f, 0.28f, 0f), -0.40f);
+            var matMeadowWarm = GetOrCreateSculptedMeadowMat("MeadowBlade_Warm",
+                BuildBiomeOverlayTex("MeadowOverlay_Warm",
+                    new Color(0.36f, 0.65f, 0.22f, 1f),
+                    new Color(0.58f, 0.73f, 0.25f, 1f),
+                    new Color(0.24f, 0.50f, 0.17f, 1f), 401),
+                new Color(0.56f, 0.78f, 0.22f, 0f), -0.20f);
+            var matMeadowMint = GetOrCreateSculptedMeadowMat("MeadowBlade_Mint",
+                BuildBiomeOverlayTex("MeadowOverlay_Mint",
+                    new Color(0.24f, 0.65f, 0.43f, 1f),
+                    new Color(0.40f, 0.76f, 0.58f, 1f),
+                    new Color(0.16f, 0.49f, 0.34f, 1f), 709),
+                new Color(0.26f, 0.76f, 0.56f, 0f), -0.20f);
+
+            // Verified native SR2 grass carpet meshes (blended with our sculpted multi-blade meadow carpets!)
             var meshShortLarge = GetMesh("mesh_grassFields02B", "mesh_grassFields02");
             var meshTallLarge = GetMesh("mesh_grassFields02", "mesh_grassFields02B");
             var meshShortSmall = GetMesh("mesh_grassFields01B", "mesh_grassFields01");
             var meshTallSmall = GetMesh("mesh_grassFields01", "mesh_grassFields01B");
 
-            // Deduplicate identical (Mesh.Pointer, Material.Pointer) pairs across biomes so border chunks
-            // merge shared grass/flower meshes into a single DrawMeshInstanced call (cuts ~45-50% of draw calls!).
             var styleDedupe = new Dictionary<(IntPtr, IntPtr, int), int>();
 
-            int AddStyle(string key, Mesh mesh, Material mat, float footR, float sMin, float sMax, float hBoost, float sink, float maxSlopeSink, bool useCol, string src)
+            int AddStyle(string key, Mesh mesh, Material mat, float footR, float sMin, float sMax, float hBoost,
+                float sink, float maxSlopeSink, float slopeAlign, float maxDistSq, bool useCol, bool isSculpted, bool preserveAccent, string src)
             {
                 if (mesh == null || mat == null) return -1;
-                int bucket = footR > 1.2f ? 2 : (useCol ? 1 : 0);
+                int bucket = (isSculpted ? 16 : 0) + (preserveAccent ? 8 : 0) + (maxDistSq > LodTier1DistSq ? 4 : (maxDistSq > LodFlowerDistSq ? 2 : 1));
                 var dedupeKey = (mesh.Pointer, mat.Pointer, bucket);
                 if (styleDedupe.TryGetValue(dedupeKey, out int existing)) return existing;
 
                 float minY = 0f;
-                try { minY = mesh.bounds.min.y; } catch { }
+                if (!isSculpted)
+                {
+                    try { minY = mesh.bounds.min.y; } catch { }
+                }
                 int idx = _instStyles.Count;
                 _instStyles.Add(new InstancedStyle
                 {
@@ -3390,75 +4082,118 @@ namespace ClassicSlimes
                     HeightBoost = hBoost,
                     BaseSink = sink,
                     MaxSlopeSink = maxSlopeSink,
+                    SlopeAlign = slopeAlign,
+                    MaxDistSq = maxDistSq,
                     UseColorProp = useCol,
+                    IsSculpted = isSculpted,
+                    PreserveAccentColor = preserveAccent,
                     SourceTag = src,
                 });
                 styleDedupe[dedupeKey] = idx;
                 return idx;
             }
 
-            void RegisterBiomeGrass(string biome, string primaryMatName, string accentMatName, string tertiaryMatName = null)
+            // Register sculpted ordinary meadow grass styles (shared across biomes -> ultra-low draw calls per chunk!)
+            // Scales tuned so world patch widths are 0.74..1.53 m and settled blade heights sit at natural lush knee-height (0.30..0.86 m)
+            // so meadows feel deep and sweeping while slimes & garden flora remain happily visible above/among the blades!
+            int scWideGreen = AddStyle("scW_green", _meadowWideMesh, matMeadowGreen, 0.72f, 0.90f, 1.16f, 0.94f, 0.05f, 0.08f, 0.80f, LodTier0DistSq, true, true, false, "ClassicMeadow_WideCarpet+MeadowBlade_Green");
+            int scWideWarm  = AddStyle("scW_warm",  _meadowWideMesh, matMeadowWarm,  0.72f, 0.88f, 1.14f, 0.94f, 0.05f, 0.08f, 0.80f, LodTier0DistSq, true, true, false, "ClassicMeadow_WideCarpet+MeadowBlade_Warm");
+            int scWideMint  = AddStyle("scW_mint",  _meadowWideMesh, matMeadowMint,  0.72f, 0.88f, 1.14f, 0.94f, 0.05f, 0.08f, 0.80f, LodTier0DistSq, true, true, false, "ClassicMeadow_WideCarpet+MeadowBlade_Mint");
+
+            int scTallGreen = AddStyle("scT_green", _meadowTallMesh, matMeadowGreen, 0.58f, 0.86f, 1.12f, 0.94f, 0.05f, 0.08f, 0.76f, LodTier1DistSq, true, true, false, "ClassicMeadow_TallPlume+MeadowBlade_Green");
+            int scTallWarm  = AddStyle("scT_warm",  _meadowTallMesh, matMeadowWarm,  0.58f, 0.85f, 1.10f, 0.94f, 0.05f, 0.08f, 0.76f, LodTier1DistSq, true, true, false, "ClassicMeadow_TallPlume+MeadowBlade_Warm");
+            int scTallMint  = AddStyle("scT_mint",  _meadowTallMesh, matMeadowMint,  0.58f, 0.85f, 1.10f, 0.94f, 0.05f, 0.08f, 0.76f, LodTier1DistSq, true, true, false, "ClassicMeadow_TallPlume+MeadowBlade_Mint");
+
+            int scSlopeGreen = AddStyle("scS_green", _meadowSlopeMesh, matMeadowGreen, 0.45f, 0.88f, 1.14f, 0.96f, 0.05f, 0.08f, 0.78f, LodTier1DistSq, true, true, false, "ClassicMeadow_SlopePatch+MeadowBlade_Green");
+            int scSlopeWarm  = AddStyle("scS_warm",  _meadowSlopeMesh, matMeadowWarm,  0.45f, 0.86f, 1.12f, 0.96f, 0.05f, 0.08f, 0.78f, LodTier1DistSq, true, true, false, "ClassicMeadow_SlopePatch+MeadowBlade_Warm");
+            int scSlopeMint  = AddStyle("scS_mint",  _meadowSlopeMesh, matMeadowMint,  0.45f, 0.86f, 1.12f, 0.96f, 0.05f, 0.08f, 0.78f, LodTier1DistSq, true, true, false, "ClassicMeadow_SlopePatch+MeadowBlade_Mint");
+
+            void AddWeighted(List<int> list, int styleIdx, int weight)
             {
-                var largeList = new List<int>(8);
-                var smallList = new List<int>(8);
+                if (styleIdx < 0) return;
+                for (int w = 0; w < weight; w++) list.Add(styleIdx);
+            }
+
+            void RegisterBiomeSculpted(string biome, int wGreen, int wWarm, int wMint)
+            {
+                var wide = new List<int>(10);
+                var tall = new List<int>(10);
+                var slope = new List<int>(10);
+                AddWeighted(wide, scWideGreen, wGreen); AddWeighted(wide, scWideWarm, wWarm); AddWeighted(wide, scWideMint, wMint);
+                AddWeighted(tall, scTallGreen, wGreen); AddWeighted(tall, scTallWarm, wWarm); AddWeighted(tall, scTallMint, wMint);
+                AddWeighted(slope, scSlopeGreen, wGreen); AddWeighted(slope, scSlopeWarm, wWarm); AddWeighted(slope, scSlopeMint, wMint);
+                _biomeWideSculpted[biome] = wide;
+                _biomeTallSculpted[biome] = tall;
+                _biomeSlopeSculpted[biome] = slope;
+            }
+
+            // Natural SR2 meadow green foundation across ALL 6 biomes with harmonious biome accents:
+            RegisterBiomeSculpted("cove",        6, 1, 0); // sunlit Arrival Harbor green lawns
+            RegisterBiomeSculpted("rad",         5, 1, 1); // vibrant emerald-lime Rad Crater slopes & floor
+            RegisterBiomeSculpted("quantum",     4, 3, 0); // sunlit green + warm golden-olive Quantum terraces
+            RegisterBiomeSculpted("mosaic",      4, 0, 3); // lush alpine meadow green + cool mint slopes
+            RegisterBiomeSculpted("quicksilver", 4, 0, 3); // rich emerald-sage Canyon Track embankments
+            RegisterBiomeSculpted("glitch",      3, 0, 5); // lush soft mint-emerald Glitch Gorge meadows
+
+            // Authentic native SR2 grass carpets blended underneath/alongside sculpted blades (green-led with tasteful accents!)
+            void RegisterBiomeNativeGrass(string biome, string primaryMatName, int primaryWeight, string accentMatName = null, int accentWeight = 0, string tertiaryMatName = null, int tertiaryWeight = 0)
+            {
+                var largeList = new List<int>(10);
+                var smallList = new List<int>(10);
 
                 var mPrimary = GetInstancedGrassMat(primaryMatName, "objFieldsGrass_Green");
-                var mAccent = GetInstancedGrassMat(accentMatName, primaryMatName, "objFieldsGrass_Green");
+                var mAccent = !string.IsNullOrEmpty(accentMatName) ? GetInstancedGrassMat(accentMatName) : null;
                 var mTertiary = !string.IsNullOrEmpty(tertiaryMatName) ? GetInstancedGrassMat(tertiaryMatName) : null;
 
                 if (mPrimary != null)
                 {
+                    bool pIsAccent = !string.Equals(primaryMatName, "objFieldsGrass_Green", StringComparison.OrdinalIgnoreCase);
                     string nSL = meshShortLarge != null ? meshShortLarge.name : "null";
                     string nTL = meshTallLarge != null ? meshTallLarge.name : "null";
-                    string nSS = meshShortSmall != null ? meshShortSmall.name : "null";
                     string nTS = meshTallSmall != null ? meshTallSmall.name : "null";
 
-                    // Cap large 02/02B scaleXZ <= 1.00f and compact 01/01B scaleXZ 0.80..1.05f so carpets never overhang hills!
-                    int tallL = AddStyle($"gL_{biome}_tall", meshTallLarge, mPrimary, 1.75f, 0.78f, 1.00f, 1.15f, 0.08f, 0.08f, true, $"{nTL}+{mPrimary.name}");
-                    int shortL = AddStyle($"gL_{biome}_short", meshShortLarge, mPrimary, 1.75f, 0.80f, 1.00f, 1.22f, 0.08f, 0.08f, true, $"{nSL}+{mPrimary.name}");
-                    if (tallL >= 0) { largeList.Add(tallL); largeList.Add(tallL); }
-                    if (shortL >= 0) largeList.Add(shortL);
-
-                    int tallS = AddStyle($"gS_{biome}_tall", meshTallSmall, mPrimary, 0.72f, 0.80f, 1.05f, 1.16f, 0.08f, 0.08f, true, $"{nTS}+{mPrimary.name}");
-                    int shortS = AddStyle($"gS_{biome}_short", meshShortSmall, mPrimary, 0.72f, 0.82f, 1.05f, 1.24f, 0.08f, 0.08f, true, $"{nSS}+{mPrimary.name}");
-                    if (tallS >= 0) { smallList.Add(tallS); smallList.Add(tallS); }
-                    if (shortS >= 0) smallList.Add(shortS);
+                    // Natural lush scale (0.90..1.18x large, 0.90..1.18x detail) — no more stubby 0.78x micro-clumps!
+                    int tallL = AddStyle($"gL_{biome}_tall", meshTallLarge, mPrimary, 1.72f, 0.90f, 1.18f, 1.18f, 0.05f, 0.08f, 0.92f, LodTier0DistSq, true, false, pIsAccent, $"{nTL}+{mPrimary.name}");
+                    int shortL = AddStyle($"gL_{biome}_short", meshShortLarge, mPrimary, 1.72f, 0.92f, 1.16f, 1.28f, 0.05f, 0.08f, 0.92f, LodTier0DistSq, true, false, pIsAccent, $"{nSL}+{mPrimary.name}");
+                    int tallS = AddStyle($"gS_{biome}_tall", meshTallSmall, mPrimary, 0.72f, 0.90f, 1.18f, 1.18f, 0.05f, 0.08f, 0.84f, LodTier1DistSq, true, false, pIsAccent, $"{nTS}+{mPrimary.name}");
+                    AddWeighted(largeList, tallL, primaryWeight * 2);
+                    AddWeighted(largeList, shortL, primaryWeight);
+                    AddWeighted(smallList, tallS, primaryWeight * 2);
                 }
 
-                if (mAccent != null && mAccent != mPrimary)
+                if (mAccent != null && mAccent != mPrimary && accentWeight > 0)
                 {
                     string nTL = meshTallLarge != null ? meshTallLarge.name : "null";
                     string nTS = meshTallSmall != null ? meshTallSmall.name : "null";
-                    int accL = AddStyle($"gL_{biome}_acc", meshTallLarge, mAccent, 1.75f, 0.78f, 1.00f, 1.15f, 0.08f, 0.08f, true, $"{nTL}+{mAccent.name}");
-                    int accS = AddStyle($"gS_{biome}_acc", meshTallSmall, mAccent, 0.72f, 0.80f, 1.05f, 1.18f, 0.08f, 0.08f, true, $"{nTS}+{mAccent.name}");
-                    if (accL >= 0) largeList.Add(accL);
-                    if (accS >= 0) smallList.Add(accS);
+                    int accL = AddStyle($"gL_{biome}_acc", meshTallLarge, mAccent, 1.72f, 0.90f, 1.15f, 1.16f, 0.05f, 0.08f, 0.92f, LodTier0DistSq, true, false, true, $"{nTL}+{mAccent.name}");
+                    int accS = AddStyle($"gS_{biome}_acc", meshTallSmall, mAccent, 0.72f, 0.90f, 1.16f, 1.18f, 0.05f, 0.08f, 0.84f, LodTier1DistSq, true, false, true, $"{nTS}+{mAccent.name}");
+                    AddWeighted(largeList, accL, accentWeight);
+                    AddWeighted(smallList, accS, accentWeight);
                 }
 
-                // Optional 3rd accent reuses already-deduplicated biome material (e.g. Pink in Glitch -> 0 extra styles!)
-                if (mTertiary != null && mTertiary != mPrimary && mTertiary != mAccent)
+                if (mTertiary != null && mTertiary != mPrimary && mTertiary != mAccent && tertiaryWeight > 0)
                 {
                     string nTL = meshTallLarge != null ? meshTallLarge.name : "null";
                     string nTS = meshTallSmall != null ? meshTallSmall.name : "null";
-                    int terL = AddStyle($"gL_{biome}_ter", meshTallLarge, mTertiary, 1.75f, 0.78f, 0.98f, 1.14f, 0.08f, 0.08f, true, $"{nTL}+{mTertiary.name}");
-                    int terS = AddStyle($"gS_{biome}_ter", meshTallSmall, mTertiary, 0.72f, 0.80f, 1.04f, 1.16f, 0.08f, 0.08f, true, $"{nTS}+{mTertiary.name}");
-                    if (terL >= 0) largeList.Add(terL);
-                    if (terS >= 0) smallList.Add(terS);
+                    int terL = AddStyle($"gL_{biome}_ter", meshTallLarge, mTertiary, 1.72f, 0.88f, 1.14f, 1.15f, 0.05f, 0.08f, 0.92f, LodTier0DistSq, true, false, true, $"{nTL}+{mTertiary.name}");
+                    int terS = AddStyle($"gS_{biome}_ter", meshTallSmall, mTertiary, 0.72f, 0.88f, 1.15f, 1.16f, 0.05f, 0.08f, 0.84f, LodTier1DistSq, true, false, true, $"{nTS}+{mTertiary.name}");
+                    AddWeighted(largeList, terL, tertiaryWeight);
+                    AddWeighted(smallList, terS, tertiaryWeight);
                 }
 
                 _biomeLargeGrass[biome] = largeList;
                 _biomeSmallGrass[biome] = smallList;
             }
 
-            // All 6 Classic Island biomes mapped to SR2's verified biome grass materials (deduplicated <= 30 total styles)!
-            RegisterBiomeGrass("cove", "objFieldsGrass_Green", "objFieldsGrass_Yellow");
-            RegisterBiomeGrass("rad", "objFieldsGrass_Green", "objFieldsGrass_Yellow");
-            RegisterBiomeGrass("quantum", "objFieldsGrass_Yellow", "objFieldsGrass_Green");
-            RegisterBiomeGrass("mosaic", "objFieldsGrass_Rainbow", "objFieldsGrass_Pink");
-            RegisterBiomeGrass("quicksilver", "objFieldsGrass_Blue", "objFieldsGrass_Rainbow");
-            RegisterBiomeGrass("glitch", "objFieldsGrass_Purple", "objFieldsGrass_Blue", "objFieldsGrass_Pink");
+            // Native SR2 carpets reinforce lush green meadows across every biome, keeping alien colors as tasteful accents!
+            RegisterBiomeNativeGrass("cove",        "objFieldsGrass_Green", 3);
+            RegisterBiomeNativeGrass("rad",         "objFieldsGrass_Green", 3);
+            RegisterBiomeNativeGrass("quantum",     "objFieldsGrass_Green", 2, "objFieldsGrass_Yellow", 1);
+            RegisterBiomeNativeGrass("mosaic",      "objFieldsGrass_Green", 2, "objFieldsGrass_Rainbow", 2);
+            RegisterBiomeNativeGrass("quicksilver", "objFieldsGrass_Green", 3, "objFieldsGrass_Blue", 1);
+            RegisterBiomeNativeGrass("glitch",      "objFieldsGrass_Green", 2, "objFieldsGrass_Purple", 2, "objFieldsGrass_Pink", 1);
 
-            // Native SR2 wildflower clusters (decoFieldsFlower02..19 + objFieldsFlowers01)
+            // Native SR2 wildflower clusters (decoFieldsFlower02..19 + objFieldsFlowers01, LodTier 2 <= 76 m)
             var flowerMat = GetInstancedMat("objFieldsFlowers01", "objOvergrownFlowers01");
             if (flowerMat != null)
             {
@@ -3469,7 +4204,7 @@ namespace ClassicSlimes
                     {
                         var fm = GetMesh(mn);
                         if (fm == null) continue;
-                        int idx = AddStyle($"fl_{biome}_{mn}", fm, flowerMat, 0.60f, 0.84f, 1.28f, 1.0f, 0.01f, 0.07f, false, $"{mn}+{flowerMat.name}");
+                        int idx = AddStyle($"fl_{biome}_{mn}", fm, flowerMat, 0.60f, 0.84f, 1.24f, 1.0f, 0.05f, 0.08f, 0.90f, LodFlowerDistSq, false, false, true, $"{mn}+{flowerMat.name}");
                         if (idx >= 0) list.Add(idx);
                     }
                     _biomeFlowers[biome] = list;
@@ -3483,17 +4218,18 @@ namespace ClassicSlimes
                 RegisterBiomeFlowers("glitch", "decoFieldsFlower05", "decoFieldsFlower06", "decoFieldsFlower19");
             }
 
-            // Native SR2 roadside pebbles (decoFieldsRock06 + objDecoFieldsRocks01)
+            // Native SR2 roadside pebbles (decoFieldsRock06 + objDecoFieldsRocks01, LodTier 2 <= 52 m)
             var pebbleMesh = GetMesh("decoFieldsRock06");
             var pebbleMat = GetInstancedMat("objDecoFieldsRocks01");
             if (pebbleMesh != null && pebbleMat != null)
             {
-                _pebbleStyleIdx = AddStyle("pebbles_road", pebbleMesh, pebbleMat, 0.60f, 0.45f, 0.85f, 1.0f, 0.05f, 0.08f, false, "decoFieldsRock06+objDecoFieldsRocks01");
+                _pebbleStyleIdx = AddStyle("pebbles_road", pebbleMesh, pebbleMat, 0.60f, 0.45f, 0.85f, 1.0f, 0.06f, 0.08f, 0.92f, LodPebbleDistSq, false, false, true, "decoFieldsRock06+objDecoFieldsRocks01");
             }
 
             int grassMeshesOk = (meshShortLarge != null ? 1 : 0) + (meshTallLarge != null ? 1 : 0)
                               + (meshShortSmall != null ? 1 : 0) + (meshTallSmall != null ? 1 : 0);
-            _grassSourceNote = $"nativeInst:deco={decoManagersFound},gMeshes={grassMeshesOk}/4,styles={_instStyles.Count},colProp={(_decoUseColorMpb ? _decoColorPropId.ToString() : "null")}";
+            int sculptedOk = (scWideGreen >= 0 ? 1 : 0) + (scTallGreen >= 0 ? 1 : 0) + (scSlopeGreen >= 0 ? 1 : 0);
+            _grassSourceNote = $"meadowHybrid:sculpt={sculptedOk}/3(22-32b),nat={grassMeshesOk}/4,deco={decoManagersFound},styles={_instStyles.Count},colProp={(_decoUseColorMpb ? _decoColorPropId.ToString() : "null")}";
         }
 
         static MaterialPropertyBlock GetOnesMpb(int count)
@@ -3508,25 +4244,92 @@ namespace ClassicSlimes
             return mpb;
         }
 
+        static Vector4 ComputeMeadowTint(float lx, float lz, bool preserveAccent, System.Random rng)
+        {
+            float micro = 0.96f + (float)rng.NextDouble() * 0.08f;
+            if (preserveAccent)
+                return new Vector4(micro, micro, micro, 1f);
+
+            // Smooth inverse-distance biome blend across all 6 Classic Island biomes so transitions never form hard seams
+            float wSum = 0f;
+            Vector3 loSum = Vector3.zero;
+            Vector3 hiSum = Vector3.zero;
+            var biomes = ClassicIsland.Biomes;
+            for (int i = 0; i < biomes.Length; i++)
+            {
+                var b = biomes[i];
+                float dx = lx - b.LocalCenter.x;
+                float dz = lz - b.LocalCenter.z;
+                float rad = Mathf.Max(42f, b.Radius * 2.2f);
+                float d2 = dx * dx + dz * dz;
+                float w = 1f / (1f + (d2 / (rad * rad)) * (d2 / (rad * rad)));
+                Vector3 lo, hi;
+                switch (BiomeKeyToSector(b.Key))
+                {
+                    case 1: // rad: rich emerald-lime meadow
+                        lo = new Vector3(0.82f, 1.00f, 0.80f);
+                        hi = new Vector3(0.98f, 1.14f, 0.84f);
+                        break;
+                    case 2: // quantum: warm sunlit meadow green & golden-olive
+                        lo = new Vector3(0.95f, 0.99f, 0.76f);
+                        hi = new Vector3(1.12f, 1.07f, 0.72f);
+                        break;
+                    case 3: // mosaic: crisp sunlit alpine meadow
+                        lo = new Vector3(0.88f, 1.00f, 0.88f);
+                        hi = new Vector3(1.04f, 1.09f, 0.98f);
+                        break;
+                    case 4: // quicksilver: lush canyon emerald-sage
+                        lo = new Vector3(0.84f, 0.98f, 0.86f);
+                        hi = new Vector3(1.00f, 1.08f, 0.96f);
+                        break;
+                    case 5: // glitch: soft mint-pastel meadow
+                        lo = new Vector3(0.86f, 1.02f, 0.94f);
+                        hi = new Vector3(1.04f, 1.08f, 1.08f);
+                        break;
+                    default: // cove: bright sunlit SR2 Rainbow-Fields meadow green
+                        lo = new Vector3(0.90f, 0.98f, 0.82f);
+                        hi = new Vector3(1.08f, 1.10f, 0.88f);
+                        break;
+                }
+                loSum += lo * w;
+                hiSum += hi * w;
+                wSum += w;
+            }
+
+            Vector3 baseLo = wSum > 1e-4f ? (loSum / wSum) : new Vector3(0.90f, 0.98f, 0.82f);
+            Vector3 baseHi = wSum > 1e-4f ? (hiSum / wSum) : new Vector3(1.08f, 1.10f, 0.88f);
+
+            // Multi-scale sunlit dapple mottling across sweeping meadows
+            float n1 = MeadowNoise(lx * 0.028f + 3.7f, lz * 0.028f - 8.1f);
+            float n2 = MeadowNoise(lx * 0.085f - 12.3f, lz * 0.085f + 5.4f);
+            float sun = Mathf.Clamp01(n1 * 0.70f + n2 * 0.30f);
+            Vector3 c = Vector3.Lerp(baseLo, baseHi, sun) * micro;
+            return new Vector4(
+                Mathf.Clamp(c.x, 0.72f, 1.15f),
+                Mathf.Clamp(c.y, 0.82f, 1.16f),
+                Mathf.Clamp(c.z, 0.68f, 1.14f),
+                1f);
+        }
+
         // ------------------------------------------------------------------ grass, wildflower & pebble placement + batching
 
         static void BuildGrassAndFlowerCarpets(float radius, float cellSize)
         {
             // Build pure-RAM area-weighted triangle pools across all 3 grass-bearing terrain meshes (~12 ms total!):
-            //   1. island_surf_grass  (open meadows, ridges, summits up to +54 m)
-            //   2. island_surf_biome  (Rad Crater & Glitch Gorge floors & rims — eliminates bare crater boundary!)
-            //   3. island_surf_cliff  (upper grassy hillsides & canyon embankments, nrm.y >= 0.64, y = 2.2..54 m!)
-            var meadowPool = BuildSurfaceTriPool("island_surf_grass", 1.20f, 56f, 0.64f);
+            //   1. island_surf_grass  (open meadows, lawns, ridges up to +55 m — ~152,360 m2)
+            //   2. island_surf_biome  (Rad Crater & Glitch Gorge floors & rims — ~10,608 m2)
+            //   3. island_surf_cliff  (grassy hillsides & canyon embankments, nrm.y >= 0.64 — ~35,044 m2)
+            var meadowPool = BuildSurfaceTriPool("island_surf_grass", 1.30f, 56f, 0.64f);
             if (meadowPool == null || !meadowPool.IsValid) return;
 
-            var biomePool = BuildSurfaceTriPool("island_surf_biome", 1.20f, 45f, 0.64f);
-            var hillPool = BuildSurfaceTriPool("island_surf_cliff", 2.20f, 55f, 0.64f);
+            var biomePool = BuildSurfaceTriPool("island_surf_biome", 1.25f, 45f, 0.64f);
+            var hillPool = BuildSurfaceTriPool("island_surf_cliff", 2.00f, 55f, 0.64f);
 
+            bool hasSculptedGrass = _biomeWideSculpted.Values.Any(l => l.Count > 0) || _biomeSlopeSculpted.Values.Any(l => l.Count > 0);
             bool hasNativeGrass = _biomeLargeGrass.Values.Any(l => l.Count > 0) || _biomeSmallGrass.Values.Any(l => l.Count > 0);
-            if (!hasNativeGrass)
+            if (!hasSculptedGrass && !hasNativeGrass)
             {
-                BuildFallbackSculptedGrass(meadowPool.Verts, meadowPool.Tris, meadowPool.ValidTris, meadowPool.ValidNrms,
-                    meadowPool.CumArea, meadowPool.TotalArea, radius, cellSize);
+                BuildFallbackSculptedGrass(meadowPool, biomePool, hillPool, radius, cellSize);
                 return;
             }
 
@@ -3534,31 +4337,71 @@ namespace ClassicSlimes
             Vector3 origin = ClassicIsland.IslandOrigin;
             float trackHw = Mathf.Max(4.8f, ClassicIsland.QuicksilverTrackWidth * 0.5f);
 
-            // Per-chunk, per-style matrix lists
+            // Per-chunk, per-style matrix & per-instance tint lists (zero per-frame allocations!)
             var chunkMatrices = new Dictionary<int, List<Matrix4x4>>[ChunkCount];
-            for (int i = 0; i < ChunkCount; i++) chunkMatrices[i] = new Dictionary<int, List<Matrix4x4>>();
-
-            // 5-point (center + N, S, E, W) TerrainCollider corner sampler for 0.0 cm hovering grass/flower/pebble edges!
-            bool SamplePatch5(float lx, float lz, float patchR, out Vector3 pC, out Vector3 cNrm,
-                out float minY, out float maxY, out Vector3 planeNrm, out float planeMinCenterY)
+            var chunkColors = new Dictionary<int, List<Vector4>>[ChunkCount];
+            for (int i = 0; i < ChunkCount; i++)
             {
-                pC = Vector3.zero;
-                cNrm = Vector3.up;
-                minY = 0f;
-                maxY = 0f;
-                planeNrm = Vector3.up;
-                planeMinCenterY = 0f;
+                chunkMatrices[i] = new Dictionary<int, List<Matrix4x4>>();
+                chunkColors[i] = new Dictionary<int, List<Vector4>>();
+            }
+
+            // Footprint-aware strict exclusion mask: keeps paved stone plazas, cobble paths, stone curbs,
+            // 10m Canyon Track asphalt, sandy beaches, portal pads, arches, map nodes & garden soil beds 100% grass-free!
+            bool IsGrassSpotBlocked(float lx, float lz, float patchFootR, bool inBiomeSurface, out float dPath, out float pathHw, out float dTrack)
+            {
+                dPath = MinDistToPathCenter(lx, lz, out pathHw);
+                dTrack = MinDistToTrackCenter(lx, lz);
+
+                float pathMin = pathHw + Mathf.Max(0.84f, patchFootR * 0.92f);
+                if (dPath < pathMin) return true;
+
+                float trackMin = trackHw + Mathf.Max(1.32f, patchFootR * 0.95f + 0.55f);
+                if (dTrack < trackMin) return true;
+
+                float circlePad = Mathf.Max(0f, patchFootR - 0.50f);
+                if (inBiomeSurface)
+                {
+                    if (IsInsideBiomeGrassClearCircle(lx, lz, circlePad)) return true;
+                }
+                else
+                {
+                    if (IsInsideGrassClearCircle(lx, lz, circlePad)) return true;
+                }
+
+                float pathGridPad = Mathf.Max(0.45f, patchFootR * 0.85f);
+                float plazaGridPad = Mathf.Max(0.58f, patchFootR * 0.92f);
+                float trackGridPad = Mathf.Max(0.65f, patchFootR * 0.95f);
+                float curbGridPad = Mathf.Max(0.52f, patchFootR * 0.85f);
+                float sandGridPad = Mathf.Max(0.75f, patchFootR * 0.95f);
+                if (IsBlockedSurfaceForPatch(lx, lz, pathGridPad, plazaGridPad, trackGridPad, curbGridPad, sandGridPad))
+                    return true;
+
+                if (patchFootR >= 1.15f && IsTooCloseToRock(lx, lz, 0.30f))
+                    return true;
+
+                return false;
+            }
+
+            // 5-point (center + N, S, E, W) TerrainCollider corner sampler returning exact corner positions & fitted slope plane
+            bool SamplePatch5(float lx, float lz, float patchR,
+                out Vector3 pC, out Vector3 cNrm, out Vector3 pN, out Vector3 pS, out Vector3 pE, out Vector3 pW,
+                out float minY, out float maxY, out Vector3 planeNrm)
+            {
+                pC = pN = pS = pE = pW = Vector3.zero;
+                cNrm = planeNrm = Vector3.up;
+                minY = maxY = 0f;
 
                 if (!TryRaycastTerrain(lx, lz, out pC, out cNrm)) return false;
-                if (pC.y < origin.y + 0.90f) return false;
+                if (pC.y < origin.y + 1.05f) return false;
 
-                if (!TryRaycastTerrain(lx, lz + patchR, out var pN, out _)) return false;
-                if (!TryRaycastTerrain(lx, lz - patchR, out var pS, out _)) return false;
-                if (!TryRaycastTerrain(lx + patchR, lz, out var pE, out _)) return false;
-                if (!TryRaycastTerrain(lx - patchR, lz, out var pW, out _)) return false;
+                if (!TryRaycastTerrain(lx, lz + patchR, out pN, out _)) return false;
+                if (!TryRaycastTerrain(lx, lz - patchR, out pS, out _)) return false;
+                if (!TryRaycastTerrain(lx + patchR, lz, out pE, out _)) return false;
+                if (!TryRaycastTerrain(lx - patchR, lz, out pW, out _)) return false;
 
                 minY = Mathf.Min(pC.y, Mathf.Min(Mathf.Min(pN.y, pS.y), Mathf.Min(pE.y, pW.y)));
-                if (minY < origin.y + 0.70f) return false;
+                if (minY < origin.y + 0.85f) return false;
                 maxY = Mathf.Max(pC.y, Mathf.Max(Mathf.Max(pN.y, pS.y), Mathf.Max(pE.y, pW.y)));
 
                 Vector3 cr = Vector3.Cross(pN - pS, pE - pW);
@@ -3572,81 +4415,160 @@ namespace ClassicSlimes
                 {
                     planeNrm = cNrm;
                 }
-
-                // Solve exact center Y so ALL 5 sampled points (C, N, S, E, W) on the tilted plane sit <= groundY!
-                // On convex bumps/ridges this equals minCornerY; on uniform slopes it avoids burying downhill blades!
-                float invNy = 1f / Mathf.Max(0.45f, planeNrm.y);
-                float syC = pC.y;
-                float syN = pN.y + (planeNrm.z * patchR) * invNy;
-                float syS = pS.y - (planeNrm.z * patchR) * invNy;
-                float syE = pE.y + (planeNrm.x * patchR) * invNy;
-                float syW = pW.y - (planeNrm.x * patchR) * invNy;
-                planeMinCenterY = Mathf.Min(syC, Mathf.Min(Mathf.Min(syN, syS), Mathf.Min(syE, syW)));
                 return true;
             }
 
-            void PushInstancedMatrix(int cIdx, int styleIdx, Vector3 worldPos, Vector3 planeNormal, float yaw, float scale)
+            // Solves exact center Y so ALL 5 sampled corners on a patch oriented along patchUp sit strictly <= terrain surface
+            static float SolveTiltedGroundY(Vector3 patchUp, float patchR, Vector3 pC, Vector3 pN, Vector3 pS, Vector3 pE, Vector3 pW)
+            {
+                float invUpY = 1f / Mathf.Max(0.55f, patchUp.y);
+                float syC = pC.y;
+                float syN = pN.y + (patchUp.z * patchR) * invUpY;
+                float syS = pS.y - (patchUp.z * patchR) * invUpY;
+                float syE = pE.y + (patchUp.x * patchR) * invUpY;
+                float syW = pW.y - (patchUp.x * patchR) * invUpY;
+                return Mathf.Min(syC, Mathf.Min(Mathf.Min(syN, syS), Mathf.Min(syE, syW)));
+            }
+
+            void PushInstanced(int cIdx, int styleIdx, Vector3 worldPos, Vector3 patchUp, float yaw, float scale, Vector4 tint)
             {
                 var st = _instStyles[styleIdx];
-                Quaternion rot = Quaternion.FromToRotation(Vector3.up, planeNormal) * Quaternion.Euler(0f, yaw, 0f);
+                Quaternion rot = Quaternion.FromToRotation(Vector3.up, patchUp) * Quaternion.Euler(0f, yaw, 0f);
                 Vector3 scVec = new Vector3(scale, scale * st.HeightBoost, scale);
                 Matrix4x4 mtx = Matrix4x4.TRS(worldPos, rot, scVec);
 
-                var dict = chunkMatrices[cIdx];
-                if (!dict.TryGetValue(styleIdx, out var list)) { list = new List<Matrix4x4>(128); dict[styleIdx] = list; }
-                list.Add(mtx);
+                var mDict = chunkMatrices[cIdx];
+                if (!mDict.TryGetValue(styleIdx, out var mList)) { mList = new List<Matrix4x4>(192); mDict[styleIdx] = mList; }
+                mList.Add(mtx);
+
+                if (st.UseColorProp && _decoUseColorMpb && _decoColorPropId != 0)
+                {
+                    var cDict = chunkColors[cIdx];
+                    if (!cDict.TryGetValue(styleIdx, out var cList)) { cList = new List<Vector4>(192); cDict[styleIdx] = cList; }
+                    cList.Add(tint);
+                }
             }
 
-            // Places a grass carpet using 5-point corner grounding; automatically downgrades wide 02/02B sheets
-            // to compact 01/01B tufts on any curved hill or ridge ((yCenter - minY) > 0.12 m or (maxY - minY) > 0.45 m)!
-            bool TryAddGroundedGrass(string biome, bool preferLarge, float lx, float lz, float yaw, float scaleScale)
+            // Places a sculpted multi-blade ordinary grass patch (WideCarpet -> auto-downgrades to compact SlopePatch on sharp crests!)
+            // with smooth skyward-clamped slope alignment and slope-proportional root sink (0.05 m + slope * 0.08 m) -> 0 floating roots!
+            bool TryAddGroundedSculpted(string biome, int tierPref, float lx, float lz, float yaw, float scaleMult)
             {
-                int styleIdx = -1;
-                float sc;
-                bool usingLarge = preferLarge;
-
-                if (usingLarge && _biomeLargeGrass.TryGetValue(biome, out var lPool) && lPool.Count > 0)
+                // tierPref: 0 = WideCarpet (32 blades), 1 = TallPlume (26 blades), 2 = SlopePatch (22 blades)
+                var poolDict = tierPref == 0 ? _biomeWideSculpted : (tierPref == 1 ? _biomeTallSculpted : _biomeSlopeSculpted);
+                if (poolDict.TryGetValue(biome, out var pool) && pool.Count > 0)
                 {
-                    styleIdx = lPool[rng.Next(lPool.Count)];
+                    int styleIdx = pool[rng.Next(pool.Count)];
                     var st = _instStyles[styleIdx];
-                    sc = Mathf.Clamp(Mathf.Lerp(st.ScaleMin, st.ScaleMax, (float)rng.NextDouble()) * scaleScale, 0.76f, 1.00f);
-                    float rL = 1.75f * sc;
-                    if (SamplePatch5(lx, lz, rL, out var pC, out _, out float minY, out float maxY, out var planeNrm, out float planeMinY)
-                        && (pC.y - minY) <= 0.12f && (maxY - minY) <= 0.45f)
+                    float sc = Mathf.Lerp(st.ScaleMin, st.ScaleMax, (float)rng.NextDouble()) * scaleMult;
+                    float patchR = st.FootprintRadius * sc;
+                    if (SamplePatch5(lx, lz, patchR, out var pC, out _, out var pN, out var pS, out var pE, out var pW, out _, out _, out var planeNrm)
+                        && planeNrm.y >= (tierPref == 0 ? 0.70f : 0.63f))
                     {
-                        float embed = 0.09f + Mathf.Max(0f, st.MeshMinY) * sc;
-                        float posY = planeMinY - embed;
-                        PushInstancedMatrix(ChunkIndexForLocal(lx, lz, radius, cellSize), styleIdx,
-                            new Vector3(pC.x, posY, pC.z), planeNrm, yaw, sc);
-                        return true;
+                        float slopeSin = Mathf.Sqrt(Mathf.Max(0f, 1f - planeNrm.y * planeNrm.y));
+                        // Conform patch base closely to hillside while clamping slightly skyward so blades still reach sunward naturally!
+                        float align = Mathf.Clamp(st.SlopeAlign - slopeSin * 0.14f, 0.62f, 0.88f);
+                        Vector3 patchUp = Vector3.Slerp(Vector3.up, planeNrm, align).normalized;
+                        float groundedY = SolveTiltedGroundY(patchUp, patchR, pC, pN, pS, pE, pW);
+                        float maxRidgeDrop = tierPref == 0 ? 0.22f : 0.25f;
+                        if ((pC.y - groundedY) <= maxRidgeDrop)
+                        {
+                            float sink = st.BaseSink + slopeSin * st.MaxSlopeSink; // 0.05m + slope * 0.08m
+                            float posY = groundedY - sink;
+                            Vector4 tint = ComputeMeadowTint(lx, lz, st.PreserveAccentColor, rng);
+                            PushInstanced(ChunkIndexForLocal(lx, lz, radius, cellSize), styleIdx,
+                                new Vector3(pC.x, posY, pC.z), patchUp, yaw, sc, tint);
+                            return true;
+                        }
                     }
-                    // Curved hill/ridge or slope -> downgrade from wide 3.8 m 02 sheet to compact 1.4 m 01/01B tuft!
-                    _grassDowngradedCount++;
-                    usingLarge = false;
+
+                    if (tierPref != 2) _grassDowngradedCount++;
+                    else { _grassSlopeRejectedCount++; return false; }
                 }
 
-                if (!_biomeSmallGrass.TryGetValue(biome, out var sPool) || sPool.Count == 0) return false;
-                styleIdx = sPool[rng.Next(sPool.Count)];
-                var sst = _instStyles[styleIdx];
-                sc = Mathf.Clamp(Mathf.Lerp(0.80f, 1.05f, (float)rng.NextDouble()) * scaleScale, 0.78f, 1.05f);
-                float rS = 0.72f * sc;
-                // Measure actual curvature relative to the 4-corner fitted plane (spC.y - sPlaneMinY <= 0.16 m) so uniform
-                // hillsides down to planeNrm.y >= 0.64 stay lushly carpeted with 0.0 cm hovering corners while sharp crests reject!
-                if (!SamplePatch5(lx, lz, rS, out var spC, out _, out _, out _, out var sPlaneNrm, out float sPlaneMinY)
-                    || sPlaneNrm.y < 0.64f || (spC.y - sPlaneMinY) > 0.16f)
+                // Downgrade to compact 22-blade SlopePatch with deep -0.08 m root skirt for sharp crests & steep embankments
+                if (!_biomeSlopeSculpted.TryGetValue(biome, out var sPool) || sPool.Count == 0) return false;
+                int sIdx = sPool[rng.Next(sPool.Count)];
+                var sst = _instStyles[sIdx];
+                float ssc = Mathf.Lerp(sst.ScaleMin, sst.ScaleMax, (float)rng.NextDouble()) * scaleMult;
+                float rS = sst.FootprintRadius * ssc;
+                if (!SamplePatch5(lx, lz, rS, out var spC, out _, out var spN, out var spS, out var spE, out var spW, out _, out _, out var sPlaneNrm)
+                    || sPlaneNrm.y < 0.62f)
                 {
                     _grassSlopeRejectedCount++;
                     return false;
                 }
-
-                float sEmbed = 0.09f + Mathf.Max(0f, sst.MeshMinY) * sc;
-                float sPosY = sPlaneMinY - sEmbed;
-                PushInstancedMatrix(ChunkIndexForLocal(lx, lz, radius, cellSize), styleIdx,
-                    new Vector3(spC.x, sPosY, spC.z), sPlaneNrm, yaw, sc);
+                float sSlopeSin = Mathf.Sqrt(Mathf.Max(0f, 1f - sPlaneNrm.y * sPlaneNrm.y));
+                float sAlign = Mathf.Clamp(sst.SlopeAlign - sSlopeSin * 0.12f, 0.64f, 0.88f);
+                Vector3 sUp = Vector3.Slerp(Vector3.up, sPlaneNrm, sAlign).normalized;
+                float sGroundedY = SolveTiltedGroundY(sUp, rS, spC, spN, spS, spE, spW);
+                if ((spC.y - sGroundedY) > 0.24f)
+                {
+                    _grassSlopeRejectedCount++;
+                    return false;
+                }
+                float sSink = sst.BaseSink + sSlopeSin * sst.MaxSlopeSink;
+                Vector4 sTint = ComputeMeadowTint(lx, lz, sst.PreserveAccentColor, rng);
+                PushInstanced(ChunkIndexForLocal(lx, lz, radius, cellSize), sIdx,
+                    new Vector3(spC.x, sGroundedY - sSink, spC.z), sUp, yaw, ssc, sTint);
                 return true;
             }
 
-            // Places a wildflower cluster ONLY on flat/gentle boulder-free ground (nrm.y >= 0.92, spread <= 0.18 m)!
+            // Places an authentic cloned vanilla SR2 grass carpet (mesh_grassFields02/02B/01) using TRUE curvature
+            // relative to the tilted slope plane (fixing the old 3.9° bug that downgraded 7,449 carpets into tiny tufts!).
+            bool TryAddGroundedNativeGrass(string biome, bool preferLarge, float lx, float lz, float yaw, float scaleMult)
+            {
+                if (preferLarge && _biomeLargeGrass.TryGetValue(biome, out var lPool) && lPool.Count > 0)
+                {
+                    int styleIdx = lPool[rng.Next(lPool.Count)];
+                    var st = _instStyles[styleIdx];
+                    float sc = Mathf.Lerp(st.ScaleMin, st.ScaleMax, (float)rng.NextDouble()) * scaleMult;
+                    float rL = st.FootprintRadius * sc;
+                    if (SamplePatch5(lx, lz, rL, out var pC, out _, out var pN, out var pS, out var pE, out var pW, out _, out _, out var planeNrm)
+                        && planeNrm.y >= 0.74f)
+                    {
+                        float slopeSin = Mathf.Sqrt(Mathf.Max(0f, 1f - planeNrm.y * planeNrm.y));
+                        Vector3 patchUp = Vector3.Slerp(Vector3.up, planeNrm, st.SlopeAlign).normalized;
+                        float groundedY = SolveTiltedGroundY(patchUp, rL, pC, pN, pS, pE, pW);
+                        // Check true convexity/ridge curvature relative to the tilted plane (<= 0.19 m), NOT raw slope height!
+                        if ((pC.y - groundedY) <= 0.19f)
+                        {
+                            float sink = st.BaseSink + slopeSin * st.MaxSlopeSink + Mathf.Max(0f, st.MeshMinY) * sc;
+                            Vector4 tint = ComputeMeadowTint(lx, lz, st.PreserveAccentColor, rng);
+                            PushInstanced(ChunkIndexForLocal(lx, lz, radius, cellSize), styleIdx,
+                                new Vector3(pC.x, groundedY - sink, pC.z), patchUp, yaw, sc, tint);
+                            return true;
+                        }
+                    }
+                    _grassDowngradedCount++;
+                }
+
+                if (!_biomeSmallGrass.TryGetValue(biome, out var sPool) || sPool.Count == 0) return false;
+                int sIdx = sPool[rng.Next(sPool.Count)];
+                var sst = _instStyles[sIdx];
+                float ssc = Mathf.Lerp(sst.ScaleMin, sst.ScaleMax, (float)rng.NextDouble()) * scaleMult;
+                float rS = sst.FootprintRadius * ssc;
+                if (!SamplePatch5(lx, lz, rS, out var spC, out _, out var spN, out var spS, out var spE, out var spW, out _, out _, out var sPlaneNrm)
+                    || sPlaneNrm.y < 0.64f)
+                {
+                    _grassSlopeRejectedCount++;
+                    return false;
+                }
+                float sSlopeSin = Mathf.Sqrt(Mathf.Max(0f, 1f - sPlaneNrm.y * sPlaneNrm.y));
+                Vector3 sUp = Vector3.Slerp(Vector3.up, sPlaneNrm, sst.SlopeAlign).normalized;
+                float sGroundedY = SolveTiltedGroundY(sUp, rS, spC, spN, spS, spE, spW);
+                if ((spC.y - sGroundedY) > 0.20f)
+                {
+                    _grassSlopeRejectedCount++;
+                    return false;
+                }
+                float sSink = sst.BaseSink + sSlopeSin * sst.MaxSlopeSink + Mathf.Max(0f, sst.MeshMinY) * ssc;
+                Vector4 sTint = ComputeMeadowTint(lx, lz, sst.PreserveAccentColor, rng);
+                PushInstanced(ChunkIndexForLocal(lx, lz, radius, cellSize), sIdx,
+                    new Vector3(spC.x, sGroundedY - sSink, spC.z), sUp, yaw, ssc, sTint);
+                return true;
+            }
+
+            // Places a wildflower cluster ONLY on flat/gentle boulder-free ground (nrm.y >= 0.90, spread <= 0.18 m)!
             bool TryAddGroundedFlower(string biome, float lx, float lz, float yaw, float scaleScale)
             {
                 if (IsTooCloseToRock(lx, lz, 2.0f)) return false;
@@ -3655,15 +4577,16 @@ namespace ClassicSlimes
                 var st = _instStyles[styleIdx];
                 float sc = Mathf.Clamp(Mathf.Lerp(st.ScaleMin, st.ScaleMax, (float)rng.NextDouble()) * scaleScale, 0.75f, 1.15f);
                 float rF = 0.62f * sc;
-                if (!SamplePatch5(lx, lz, rF, out var pC, out var cNrm, out float minY, out float maxY, out var planeNrm, out float planeMinY))
+                if (!SamplePatch5(lx, lz, rF, out var pC, out var cNrm, out var pN, out var pS, out var pE, out var pW, out float minY, out float maxY, out var planeNrm))
                     return false;
-                if (cNrm.y < 0.92f || planeNrm.y < 0.92f || (maxY - minY) > 0.18f || (pC.y - minY) > 0.10f)
+                if (cNrm.y < 0.91f || planeNrm.y < 0.91f || (maxY - minY) > 0.18f || (pC.y - minY) > 0.10f)
                     return false;
 
-                float embed = 0.10f + Mathf.Max(0f, st.MeshMinY) * sc;
+                float planeMinY = SolveTiltedGroundY(planeNrm, rF, pC, pN, pS, pE, pW);
+                float embed = 0.09f + Mathf.Max(0f, st.MeshMinY) * sc;
                 float posY = Mathf.Min(planeMinY, minY) - embed;
-                PushInstancedMatrix(ChunkIndexForLocal(lx, lz, radius, cellSize), styleIdx,
-                    new Vector3(pC.x, posY, pC.z), planeNrm, yaw, sc);
+                PushInstanced(ChunkIndexForLocal(lx, lz, radius, cellSize), styleIdx,
+                    new Vector3(pC.x, posY, pC.z), planeNrm, yaw, sc, Vector4.one);
                 return true;
             }
 
@@ -3672,176 +4595,248 @@ namespace ClassicSlimes
                 if (_pebbleStyleIdx < 0) return false;
                 var st = _instStyles[_pebbleStyleIdx];
                 float rP = 0.50f * sc;
-                if (!SamplePatch5(lx, lz, rP, out var pC, out var cNrm, out float minY, out float maxY, out var planeNrm, out float planeMinY))
+                if (!SamplePatch5(lx, lz, rP, out var pC, out var cNrm, out var pN, out var pS, out var pE, out var pW, out float minY, out float maxY, out var planeNrm))
                     return false;
                 if (cNrm.y < 0.66f || (maxY - minY) > 0.32f) return false;
+                float planeMinY = SolveTiltedGroundY(planeNrm, rP, pC, pN, pS, pE, pW);
                 float embed = 0.08f + Mathf.Max(0f, st.MeshMinY) * sc;
                 float posY = Mathf.Min(planeMinY, minY) - embed;
-                PushInstancedMatrix(ChunkIndexForLocal(lx, lz, radius, cellSize), _pebbleStyleIdx,
-                    new Vector3(pC.x, posY, pC.z), planeNrm, yaw, sc);
+                PushInstanced(ChunkIndexForLocal(lx, lz, radius, cellSize), _pebbleStyleIdx,
+                    new Vector3(pC.x, posY, pC.z), planeNrm, yaw, sc, Vector4.one);
                 return true;
             }
 
-            int largePlaced = 0, smallPlaced = 0, biomePlaced = 0, hillPlaced = 0, flowerPlaced = 0, pebblePlaced = 0;
+            int sculptedPlaced = 0, nativePlaced = 0, biomePlaced = 0, hillPlaced = 0, flowerPlaced = 0, pebblePlaced = 0;
 
-            // ---- Pass A1: Meadow Large Carpets (island_surf_grass; auto-downgrades to compact 01/01B on curved hills!) ----
-            int mLarge = 0;
-            for (int attempt = 0; attempt < TargetMeadowLargeGrass * 5 && mLarge < TargetMeadowLargeGrass; attempt++)
+            // ---- Pass 1: Sweeping Open Meadows & Arrival Harbor Lawns (island_surf_grass — 152,360 m2) ----
+            if (hasSculptedGrass)
             {
-                Vector3 lp = meadowPool.Sample(rng, out Vector3 nrm);
-                if (lp.y < 1.25f || nrm.y < 0.74f) continue;
-                if (IsInsideGrassClearCircle(lp.x, lp.z, 0.65f)) continue;
-                if (IsBlockedSurfaceForPatch(lp.x, lp.z, 1.35f, 1.20f, 1.15f)) continue;
+                // 1a. Wide 32-blade sculpted ordinary meadow carpets (LodTier 0 -> visible out to 132 m!)
+                int mWide = 0;
+                for (int attempt = 0; attempt < TargetMeadowWideSculpted * 4 && mWide < TargetMeadowWideSculpted; attempt++)
+                {
+                    Vector3 lp = meadowPool.Sample(rng, out Vector3 nrm);
+                    if (lp.y < 1.35f || nrm.y < 0.68f) continue;
+                    if (IsGrassSpotBlocked(lp.x, lp.z, 1.12f, false, out float dPath, out float pathHw, out float dTrack)) continue;
 
-                float dPath = MinDistToPathCenter(lp.x, lp.z, out float pathHw);
-                if (dPath < pathHw + 1.55f) continue;
-                float dTrack = MinDistToTrackCenter(lp.x, lp.z);
-                if (dTrack < trackHw + 1.65f) continue;
+                    string biome = SectorToBiomeKey(ResolveBiomeSector(lp));
+                    float noise = MeadowNoise(lp.x * 0.040f, lp.z * 0.040f);
+                    bool richLawn = biome == "cove" || dPath <= pathHw + 14f || dTrack <= trackHw + 16f;
+                    float prob = richLawn ? Mathf.Lerp(0.94f, 1.00f, noise) : Mathf.Lerp(0.76f, 1.00f, noise);
+                    if ((float)rng.NextDouble() > prob) continue;
 
-                float noise = MeadowNoise(lp.x * 0.045f, lp.z * 0.045f);
-                bool nearEdge = dPath <= pathHw + 12.0f || dTrack <= trackHw + 15.0f;
-                float prob = nearEdge ? Mathf.Lerp(0.88f, 1.00f, noise) : Mathf.Lerp(0.68f, 1.00f, noise);
-                if ((float)rng.NextDouble() > prob) continue;
+                    if (!TryAddGroundedSculpted(biome, 0, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 1f)) continue;
+                    mWide++;
+                    sculptedPlaced++;
+                }
 
-                string biome = SectorToBiomeKey(ResolveBiomeSector(lp));
-                if (!TryAddGroundedGrass(biome, true, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 1f)) continue;
-                mLarge++;
-                largePlaced++;
+                // 1b. Tall 26-blade sweeping ordinary grass plumes filling near/mid meadows (LodTier 1 -> 96 m)
+                int mTall = 0;
+                for (int attempt = 0; attempt < TargetMeadowTallSculpted * 4 && mTall < TargetMeadowTallSculpted; attempt++)
+                {
+                    Vector3 lp = meadowPool.Sample(rng, out Vector3 nrm);
+                    if (lp.y < 1.30f || nrm.y < 0.64f) continue;
+                    if (IsGrassSpotBlocked(lp.x, lp.z, 0.90f, false, out float dPath, out float pathHw, out float dTrack)) continue;
+
+                    string biome = SectorToBiomeKey(ResolveBiomeSector(lp));
+                    float noise = MeadowNoise(lp.x * 0.065f + 9.2f, lp.z * 0.065f - 4.1f);
+                    bool richLawn = biome == "cove" || dPath <= pathHw + 12f || dTrack <= trackHw + 14f;
+                    float prob = richLawn ? Mathf.Lerp(0.92f, 1.00f, noise) : Mathf.Lerp(0.72f, 1.00f, noise);
+                    if ((float)rng.NextDouble() > prob) continue;
+
+                    int tier = (nrm.y < 0.80f) ? 2 : 1;
+                    if (!TryAddGroundedSculpted(biome, tier, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 1f)) continue;
+                    mTall++;
+                    sculptedPlaced++;
+                }
             }
 
-            // ---- Pass B1: Meadow Compact Detail Clumps (island_surf_grass) ----
-            int mSmall = 0;
-            for (int attempt = 0; attempt < TargetMeadowSmallGrass * 5 && mSmall < TargetMeadowSmallGrass; attempt++)
+            if (hasNativeGrass)
             {
-                Vector3 lp = meadowPool.Sample(rng, out Vector3 nrm);
-                if (lp.y < 1.20f || nrm.y < 0.64f) continue;
-                if (IsInsideGrassClearCircle(lp.x, lp.z, 0.15f)) continue;
-                if (IsBlockedSurfaceForPatch(lp.x, lp.z, 0.50f, 0.50f, 0.45f)) continue;
+                // 1c. Authentic SR2 wide grass carpets blended seamlessly beneath our sculpted meadow blades (LodTier 0 -> 132 m)
+                int mNatL = 0;
+                for (int attempt = 0; attempt < TargetMeadowNativeLarge * 4 && mNatL < TargetMeadowNativeLarge; attempt++)
+                {
+                    Vector3 lp = meadowPool.Sample(rng, out Vector3 nrm);
+                    if (lp.y < 1.35f || nrm.y < 0.72f) continue;
+                    if (IsGrassSpotBlocked(lp.x, lp.z, 1.95f, false, out float dPath, out float pathHw, out float dTrack)) continue;
 
-                float dPath = MinDistToPathCenter(lp.x, lp.z, out float pathHw);
-                if (dPath < pathHw + 0.75f) continue;
-                float dTrack = MinDistToTrackCenter(lp.x, lp.z);
-                if (dTrack < trackHw + 1.05f) continue;
+                    float noise = MeadowNoise(lp.x * 0.045f - 3.3f, lp.z * 0.045f + 6.7f);
+                    bool nearEdge = dPath <= pathHw + 12f || dTrack <= trackHw + 15f;
+                    float prob = nearEdge ? Mathf.Lerp(0.88f, 1.00f, noise) : Mathf.Lerp(0.70f, 1.00f, noise);
+                    if ((float)rng.NextDouble() > prob) continue;
 
-                bool onVerge = dPath <= pathHw + 9.0f || dTrack <= trackHw + 12.0f;
-                float noise = MeadowNoise(lp.x * 0.075f + 9.2f, lp.z * 0.075f - 4.1f);
-                float prob = onVerge ? Mathf.Lerp(0.92f, 1.00f, noise) : Mathf.Lerp(0.64f, 0.98f, noise);
-                if ((float)rng.NextDouble() > prob) continue;
+                    string biome = SectorToBiomeKey(ResolveBiomeSector(lp));
+                    if (!TryAddGroundedNativeGrass(biome, true, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 1f)) continue;
+                    mNatL++;
+                    nativePlaced++;
+                }
 
-                string biome = SectorToBiomeKey(ResolveBiomeSector(lp));
-                if (!TryAddGroundedGrass(biome, false, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 1f)) continue;
-                mSmall++;
-                smallPlaced++;
+                // 1d. Authentic SR2 medium tufts weaving silhouette variety into the meadow floor (LodTier 1 -> 96 m)
+                int mNatS = 0;
+                for (int attempt = 0; attempt < TargetMeadowNativeDetail * 4 && mNatS < TargetMeadowNativeDetail; attempt++)
+                {
+                    Vector3 lp = meadowPool.Sample(rng, out Vector3 nrm);
+                    if (lp.y < 1.30f || nrm.y < 0.66f) continue;
+                    if (IsGrassSpotBlocked(lp.x, lp.z, 0.90f, false, out _, out _, out _)) continue;
+
+                    string biome = SectorToBiomeKey(ResolveBiomeSector(lp));
+                    if (!TryAddGroundedNativeGrass(biome, false, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 1f)) continue;
+                    mNatS++;
+                    nativePlaced++;
+                }
             }
 
-            // ---- Pass A2 & B2: Rad Crater & Glitch Gorge Floors/Rims (island_surf_biome, >= 1.4 m clear of crystals/foods!) ----
+            // ---- Pass 2: Emerald Rad Crater & Glitch Gorge Floors/Rims (island_surf_biome — 10,608 m2, 3.3x denser!) ----
             if (biomePool != null && biomePool.IsValid)
             {
-                int bLarge = 0;
-                for (int attempt = 0; attempt < TargetBiomeLargeGrass * 6 && bLarge < TargetBiomeLargeGrass; attempt++)
+                if (hasSculptedGrass)
                 {
-                    Vector3 lp = biomePool.Sample(rng, out Vector3 nrm);
-                    if (lp.y < 1.25f || nrm.y < 0.76f) continue;
-                    if (IsInsideBiomeGrassClearCircle(lp.x, lp.z, 0.40f)) continue;
-                    if (IsBlockedSurfaceForPatch(lp.x, lp.z, 1.20f, 1.00f, 1.15f)) continue;
-                    if (MinDistToPathCenter(lp.x, lp.z, out float pathHw) < pathHw + 1.45f) continue;
-                    if (MinDistToTrackCenter(lp.x, lp.z) < trackHw + 1.65f) continue;
+                    int bWide = 0;
+                    for (int attempt = 0; attempt < TargetBiomeWideSculpted * 5 && bWide < TargetBiomeWideSculpted; attempt++)
+                    {
+                        Vector3 lp = biomePool.Sample(rng, out Vector3 nrm);
+                        if (lp.y < 1.30f || nrm.y < 0.68f) continue;
+                        if (IsGrassSpotBlocked(lp.x, lp.z, 0.95f, true, out _, out _, out _)) continue;
 
-                    float clump = MeadowNoise(lp.x * 0.065f + 4.3f, lp.z * 0.065f - 7.1f);
-                    if (clump < 0.34f && (float)rng.NextDouble() > 0.35f) continue;
+                        string biome = SectorToBiomeKey(ResolveBiomeSector(lp));
+                        if (!TryAddGroundedSculpted(biome, 0, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 0.98f)) continue;
+                        bWide++;
+                        biomePlaced++;
+                        sculptedPlaced++;
+                    }
 
-                    string biome = SectorToBiomeKey(ResolveBiomeSector(lp));
-                    if (!TryAddGroundedGrass(biome, true, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 0.96f)) continue;
-                    bLarge++;
-                    biomePlaced++;
-                    largePlaced++;
+                    int bTall = 0;
+                    for (int attempt = 0; attempt < TargetBiomeTallSculpted * 5 && bTall < TargetBiomeTallSculpted; attempt++)
+                    {
+                        Vector3 lp = biomePool.Sample(rng, out Vector3 nrm);
+                        if (lp.y < 1.25f || nrm.y < 0.64f) continue;
+                        if (IsGrassSpotBlocked(lp.x, lp.z, 0.72f, true, out _, out _, out _)) continue;
+
+                        string biome = SectorToBiomeKey(ResolveBiomeSector(lp));
+                        int tier = (nrm.y < 0.80f) ? 2 : 1;
+                        if (!TryAddGroundedSculpted(biome, tier, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 0.98f)) continue;
+                        bTall++;
+                        biomePlaced++;
+                        sculptedPlaced++;
+                    }
                 }
 
-                int bSmall = 0;
-                for (int attempt = 0; attempt < TargetBiomeSmallGrass * 6 && bSmall < TargetBiomeSmallGrass; attempt++)
+                if (hasNativeGrass)
                 {
-                    Vector3 lp = biomePool.Sample(rng, out Vector3 nrm);
-                    if (lp.y < 1.20f || nrm.y < 0.64f) continue;
-                    if (IsInsideBiomeGrassClearCircle(lp.x, lp.z, 0.0f)) continue;
-                    if (IsBlockedSurfaceForPatch(lp.x, lp.z, 0.45f, 0.45f, 0.45f)) continue;
-                    float dPath = MinDistToPathCenter(lp.x, lp.z, out float pathHw);
-                    if (dPath < pathHw + 0.72f) continue;
-                    if (MinDistToTrackCenter(lp.x, lp.z) < trackHw + 1.05f) continue;
+                    int bNatL = 0;
+                    for (int attempt = 0; attempt < TargetBiomeNativeLarge * 5 && bNatL < TargetBiomeNativeLarge; attempt++)
+                    {
+                        Vector3 lp = biomePool.Sample(rng, out Vector3 nrm);
+                        if (lp.y < 1.30f || nrm.y < 0.74f) continue;
+                        if (IsGrassSpotBlocked(lp.x, lp.z, 1.75f, true, out _, out _, out _)) continue;
 
-                    float clump = MeadowNoise(lp.x * 0.085f - 11.4f, lp.z * 0.085f + 5.7f);
-                    bool nearPath = dPath <= pathHw + 5.5f;
-                    float prob = nearPath ? Mathf.Lerp(0.82f, 1.00f, clump) : Mathf.Lerp(0.42f, 0.96f, clump);
-                    if ((float)rng.NextDouble() > prob) continue;
+                        string biome = SectorToBiomeKey(ResolveBiomeSector(lp));
+                        if (!TryAddGroundedNativeGrass(biome, true, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 0.96f)) continue;
+                        bNatL++;
+                        biomePlaced++;
+                        nativePlaced++;
+                    }
 
-                    string biome = SectorToBiomeKey(ResolveBiomeSector(lp));
-                    if (!TryAddGroundedGrass(biome, false, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 0.98f)) continue;
-                    bSmall++;
-                    biomePlaced++;
-                    smallPlaced++;
+                    int bNatS = 0;
+                    for (int attempt = 0; attempt < TargetBiomeNativeDetail * 5 && bNatS < TargetBiomeNativeDetail; attempt++)
+                    {
+                        Vector3 lp = biomePool.Sample(rng, out Vector3 nrm);
+                        if (lp.y < 1.25f || nrm.y < 0.65f) continue;
+                        if (IsGrassSpotBlocked(lp.x, lp.z, 0.82f, true, out _, out _, out _)) continue;
+
+                        string biome = SectorToBiomeKey(ResolveBiomeSector(lp));
+                        if (!TryAddGroundedNativeGrass(biome, false, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 0.98f)) continue;
+                        bNatS++;
+                        biomePlaced++;
+                        nativePlaced++;
+                    }
                 }
             }
 
-            // ---- Pass A3 & B3: Upper Hillsides & Canyon Embankments (island_surf_cliff, nrm.y >= 0.64, y = 2.2..54 m!) ----
+            // ---- Pass 3: Grassy Hillsides & Canyon Embankments (island_surf_cliff, nrm.y >= 0.64 — 35,044 m2, 3.5x denser!) ----
             if (hillPool != null && hillPool.IsValid)
             {
-                int hLarge = 0;
-                for (int attempt = 0; attempt < TargetHillsideLargeGrass * 7 && hLarge < TargetHillsideLargeGrass; attempt++)
+                if (hasSculptedGrass)
                 {
-                    Vector3 lp = hillPool.Sample(rng, out Vector3 nrm);
-                    if (lp.y < 2.60f || lp.y > 54.0f || nrm.y < 0.78f) continue;
-                    if (IsInsideGrassClearCircle(lp.x, lp.z, 0.55f)) continue;
-                    if (IsBlockedSurfaceForPatch(lp.x, lp.z, 1.25f, 1.15f, 1.05f)) continue;
-                    if (MinDistToPathCenter(lp.x, lp.z, out float pathHw) < pathHw + 1.50f) continue;
-                    if (MinDistToTrackCenter(lp.x, lp.z) < trackHw + 1.55f) continue;
+                    int hWide = 0;
+                    for (int attempt = 0; attempt < TargetHillsideWideSculpted * 5 && hWide < TargetHillsideWideSculpted; attempt++)
+                    {
+                        Vector3 lp = hillPool.Sample(rng, out Vector3 nrm);
+                        if (lp.y < 2.20f || lp.y > 54.0f || nrm.y < 0.72f) continue;
+                        if (IsGrassSpotBlocked(lp.x, lp.z, 1.05f, false, out _, out _, out float dTrack)) continue;
 
-                    float noise = MeadowNoise(lp.x * 0.055f + 13.1f, lp.z * 0.055f + 2.9f);
-                    if ((float)rng.NextDouble() > Mathf.Lerp(0.68f, 1.00f, noise)) continue;
+                        float noise = MeadowNoise(lp.x * 0.050f + 13.1f, lp.z * 0.050f + 2.9f);
+                        float prob = dTrack <= trackHw + 22f ? Mathf.Lerp(0.90f, 1.00f, noise) : Mathf.Lerp(0.76f, 1.00f, noise);
+                        if ((float)rng.NextDouble() > prob) continue;
 
-                    string biome = SectorToBiomeKey(ResolveBiomeSector(lp));
-                    if (!TryAddGroundedGrass(biome, true, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 0.96f)) continue;
-                    hLarge++;
-                    hillPlaced++;
-                    largePlaced++;
+                        string biome = SectorToBiomeKey(ResolveBiomeSector(lp));
+                        if (!TryAddGroundedSculpted(biome, 0, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 0.96f)) continue;
+                        hWide++;
+                        hillPlaced++;
+                        sculptedPlaced++;
+                    }
+
+                    int hSlope = 0;
+                    for (int attempt = 0; attempt < TargetHillsideSlopeSculpted * 5 && hSlope < TargetHillsideSlopeSculpted; attempt++)
+                    {
+                        Vector3 lp = hillPool.Sample(rng, out Vector3 nrm);
+                        if (lp.y < 2.00f || lp.y > 54.0f || nrm.y < 0.64f) continue;
+                        if (IsGrassSpotBlocked(lp.x, lp.z, 0.74f, false, out _, out _, out float dTrack)) continue;
+
+                        bool nearTrack = dTrack <= trackHw + 22f;
+                        float noise = MeadowNoise(lp.x * 0.065f - 6.4f, lp.z * 0.065f + 14.2f);
+                        float slopeBias = Mathf.InverseLerp(0.62f, 0.80f, nrm.y);
+                        float prob = nearTrack ? Mathf.Lerp(0.92f, 1.00f, noise) : Mathf.Lerp(0.72f, 1.00f, noise * 0.65f + slopeBias * 0.35f);
+                        if ((float)rng.NextDouble() > prob) continue;
+
+                        string biome = SectorToBiomeKey(ResolveBiomeSector(lp));
+                        if (!TryAddGroundedSculpted(biome, 2, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 1.02f)) continue;
+                        hSlope++;
+                        hillPlaced++;
+                        sculptedPlaced++;
+                    }
                 }
 
-                int hSmall = 0;
-                for (int attempt = 0; attempt < TargetHillsideSmallGrass * 6 && hSmall < TargetHillsideSmallGrass; attempt++)
+                if (hasNativeGrass)
                 {
-                    Vector3 lp = hillPool.Sample(rng, out Vector3 nrm);
-                    if (lp.y < 2.20f || lp.y > 54.0f || nrm.y < 0.64f) continue;
-                    if (IsInsideGrassClearCircle(lp.x, lp.z, 0.15f)) continue;
-                    if (IsBlockedSurfaceForPatch(lp.x, lp.z, 0.45f, 0.45f, 0.40f)) continue;
-                    if (MinDistToPathCenter(lp.x, lp.z, out float pathHw) < pathHw + 0.75f) continue;
-                    float dTrack = MinDistToTrackCenter(lp.x, lp.z);
-                    if (dTrack < trackHw + 1.05f) continue;
+                    int hNatL = 0;
+                    for (int attempt = 0; attempt < TargetHillsideNativeLarge * 5 && hNatL < TargetHillsideNativeLarge; attempt++)
+                    {
+                        Vector3 lp = hillPool.Sample(rng, out Vector3 nrm);
+                        if (lp.y < 2.40f || lp.y > 54.0f || nrm.y < 0.74f) continue;
+                        if (IsGrassSpotBlocked(lp.x, lp.z, 1.85f, false, out _, out _, out _)) continue;
 
-                    bool nearTrack = dTrack <= trackHw + 18.0f;
-                    float noise = MeadowNoise(lp.x * 0.070f - 6.4f, lp.z * 0.070f + 14.2f);
-                    float slopeBias = Mathf.InverseLerp(0.62f, 0.80f, nrm.y);
-                    float prob = nearTrack ? Mathf.Lerp(0.85f, 1.00f, noise) : Mathf.Lerp(0.55f, 0.98f, noise * 0.7f + slopeBias * 0.3f);
-                    if ((float)rng.NextDouble() > prob) continue;
+                        string biome = SectorToBiomeKey(ResolveBiomeSector(lp));
+                        if (!TryAddGroundedNativeGrass(biome, true, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 0.96f)) continue;
+                        hNatL++;
+                        hillPlaced++;
+                        nativePlaced++;
+                    }
 
-                    string biome = SectorToBiomeKey(ResolveBiomeSector(lp));
-                    if (!TryAddGroundedGrass(biome, false, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 0.98f)) continue;
-                    hSmall++;
-                    hillPlaced++;
-                    smallPlaced++;
+                    int hNatS = 0;
+                    for (int attempt = 0; attempt < TargetHillsideNativeDetail * 5 && hNatS < TargetHillsideNativeDetail; attempt++)
+                    {
+                        Vector3 lp = hillPool.Sample(rng, out Vector3 nrm);
+                        if (lp.y < 2.10f || lp.y > 54.0f || nrm.y < 0.65f) continue;
+                        if (IsGrassSpotBlocked(lp.x, lp.z, 0.85f, false, out _, out _, out _)) continue;
+
+                        string biome = SectorToBiomeKey(ResolveBiomeSector(lp));
+                        if (!TryAddGroundedNativeGrass(biome, false, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 0.98f)) continue;
+                        hNatS++;
+                        hillPlaced++;
+                        nativePlaced++;
+                    }
                 }
             }
 
-            // ---- Pass C1: Meadow Wildflowers (strictly flat/gentle nrm.y >= 0.92, spread <= 0.18 m, >= 2 m off boulders!) ----
+            // ---- Pass C1: Meadow Wildflowers (strictly flat/gentle nrm.y >= 0.91, spread <= 0.18 m, >= 2 m off boulders!) ----
             int mFlowers = 0;
             for (int attempt = 0; attempt < TargetMeadowFlowers * 8 && mFlowers < TargetMeadowFlowers; attempt++)
             {
                 Vector3 lp = meadowPool.Sample(rng, out Vector3 nrm);
-                if (lp.y < 1.25f || nrm.y < 0.92f) continue;
-                if (IsInsideGrassClearCircle(lp.x, lp.z, 0.12f)) continue;
-                if (IsBlockedSurfaceForPatch(lp.x, lp.z, 0.45f, 0.45f, 0.45f)) continue;
-
-                float dPath = MinDistToPathCenter(lp.x, lp.z, out float pathHw);
-                if (dPath < pathHw + 0.75f) continue;
-                float dTrack = MinDistToTrackCenter(lp.x, lp.z);
-                if (dTrack < trackHw + 1.05f) continue;
+                if (lp.y < 1.30f || nrm.y < 0.91f) continue;
+                if (IsGrassSpotBlocked(lp.x, lp.z, 0.72f, false, out float dPath, out float pathHw, out float dTrack)) continue;
 
                 bool onVerge = dPath <= pathHw + 8.0f || dTrack <= trackHw + 10.0f;
                 float clump = MeadowNoise(lp.x * 0.11f - 17f, lp.z * 0.11f + 23f);
@@ -3860,11 +4855,8 @@ namespace ClassicSlimes
                 for (int attempt = 0; attempt < TargetBiomeFlowers * 9 && bFlowers < TargetBiomeFlowers; attempt++)
                 {
                     Vector3 lp = biomePool.Sample(rng, out Vector3 nrm);
-                    if (lp.y < 1.25f || nrm.y < 0.92f) continue;
-                    if (IsInsideBiomeGrassClearCircle(lp.x, lp.z, 0.0f)) continue;
-                    if (IsBlockedSurfaceForPatch(lp.x, lp.z, 0.40f, 0.40f, 0.40f)) continue;
-                    if (MinDistToPathCenter(lp.x, lp.z, out float pathHw) < pathHw + 0.72f) continue;
-                    if (MinDistToTrackCenter(lp.x, lp.z) < trackHw + 1.05f) continue;
+                    if (lp.y < 1.30f || nrm.y < 0.91f) continue;
+                    if (IsGrassSpotBlocked(lp.x, lp.z, 0.65f, true, out _, out _, out _)) continue;
 
                     string biome = SectorToBiomeKey(ResolveBiomeSector(lp));
                     if (!TryAddGroundedFlower(biome, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 1.02f)) continue;
@@ -3873,18 +4865,15 @@ namespace ClassicSlimes
                 }
             }
 
-            // ---- Pass C3: Upper Hillside Flat-Crown Wildflowers (nrm.y >= 0.92, spread <= 0.18 m) ----
+            // ---- Pass C3: Upper Hillside Flat-Crown Wildflowers (nrm.y >= 0.91, spread <= 0.18 m) ----
             if (hillPool != null && hillPool.IsValid)
             {
                 int hFlowers = 0;
                 for (int attempt = 0; attempt < TargetHillsideFlowers * 10 && hFlowers < TargetHillsideFlowers; attempt++)
                 {
                     Vector3 lp = hillPool.Sample(rng, out Vector3 nrm);
-                    if (lp.y < 2.40f || lp.y > 53.5f || nrm.y < 0.92f) continue;
-                    if (IsInsideGrassClearCircle(lp.x, lp.z, 0.12f)) continue;
-                    if (IsBlockedSurfaceForPatch(lp.x, lp.z, 0.40f, 0.40f, 0.40f)) continue;
-                    if (MinDistToPathCenter(lp.x, lp.z, out float pathHw) < pathHw + 0.75f) continue;
-                    if (MinDistToTrackCenter(lp.x, lp.z) < trackHw + 1.05f) continue;
+                    if (lp.y < 2.40f || lp.y > 53.5f || nrm.y < 0.91f) continue;
+                    if (IsGrassSpotBlocked(lp.x, lp.z, 0.65f, false, out _, out _, out _)) continue;
 
                     string biome = SectorToBiomeKey(ResolveBiomeSector(lp));
                     if (!TryAddGroundedFlower(biome, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 0.98f)) continue;
@@ -3893,7 +4882,7 @@ namespace ClassicSlimes
                 }
             }
 
-            // ---- Pass D1: Dedicated Trackside Grass & Wildflower Ribbon hugging ALL 1,070 m of the Quicksilver raceway evenly ----
+            // ---- Pass D1: Dedicated Trackside Ordinary Meadow Grass & Wildflower Ribbon hugging ALL 1,070 m of the Canyon Track ----
             var trackWorldPts = ClassicIsland.QuicksilverTrackWaypoints;
             int trackN = trackWorldPts != null ? trackWorldPts.Length : 0;
             if (trackN >= 3)
@@ -3918,24 +4907,28 @@ namespace ClassicSlimes
                     Vector3 fwd = seg / segLen;
                     Vector3 right = new Vector3(fwd.z, 0f, -fwd.x);
 
-                    int segGrassCap = Math.Max(2, Mathf.CeilToInt(TargetTracksideRibbonGrass * (segLen / totalTrackLen) * 1.08f));
+                    int segGrassCap = Math.Max(3, Mathf.CeilToInt(TargetTracksideRibbonGrass * (segLen / totalTrackLen) * 1.10f));
                     int segGrassPlaced = 0;
                     for (int k = 0; k < segGrassCap * 4 && segGrassPlaced < segGrassCap && tGrass < TargetTracksideRibbonGrass; k++)
                     {
                         float t = (float)rng.NextDouble();
                         int side = (k & 1) == 0 ? 1 : -1;
-                        float lat = trackHw + 1.25f + (float)rng.NextDouble() * 3.20f;
+                        // Strictly outside 10m track asphalt + curbs (lat >= trackHw + 1.45 m) sweeping up the embankment!
+                        float lat = trackHw + 1.45f + (float)rng.NextDouble() * 5.40f;
                         Vector3 lp = Vector3.Lerp(a, b, t) + right * (side * lat);
-                        if (IsInsideGrassClearCircle(lp.x, lp.z, 0.0f)) continue;
-                        if (MinDistToTrackCenter(lp.x, lp.z) < trackHw + 1.25f) continue;
-                        if (MinDistToPathCenter(lp.x, lp.z, out float hwP) < hwP + 0.72f) continue;
-                        if (IsBlockedSurfaceForPatch(lp.x, lp.z, 0.35f, 0.45f, 0.25f)) continue;
+                        bool outerBand = lat > trackHw + 2.85f;
+                        float reqFoot = outerBand ? 0.85f : 0.62f;
+                        if (IsGrassSpotBlocked(lp.x, lp.z, reqFoot, false, out _, out _, out _)) continue;
 
                         string biome = SectorToBiomeKey(ResolveBiomeSector(lp));
-                        if (!TryAddGroundedGrass(biome, false, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 1f)) continue;
+                        bool ok = hasSculptedGrass
+                            ? TryAddGroundedSculpted(biome, outerBand ? 1 : 2, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 1.02f)
+                            : TryAddGroundedNativeGrass(biome, false, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 1f);
+                        if (!ok) continue;
                         segGrassPlaced++;
                         tGrass++;
-                        smallPlaced++;
+                        if (hasSculptedGrass) sculptedPlaced++;
+                        else nativePlaced++;
                     }
 
                     int segFlowCap = Math.Max(1, Mathf.CeilToInt(TargetTracksideRibbonFlowers * (segLen / totalTrackLen) * 1.12f));
@@ -3944,12 +4937,9 @@ namespace ClassicSlimes
                     {
                         float t = (float)rng.NextDouble();
                         int side = (k & 1) == 0 ? 1 : -1;
-                        float lat = trackHw + 1.30f + (float)rng.NextDouble() * 2.85f;
+                        float lat = trackHw + 1.45f + (float)rng.NextDouble() * 3.10f;
                         Vector3 lp = Vector3.Lerp(a, b, t) + right * (side * lat);
-                        if (IsInsideGrassClearCircle(lp.x, lp.z, 0.0f)) continue;
-                        if (MinDistToTrackCenter(lp.x, lp.z) < trackHw + 1.25f) continue;
-                        if (MinDistToPathCenter(lp.x, lp.z, out float hwP) < hwP + 0.72f) continue;
-                        if (IsBlockedSurfaceForPatch(lp.x, lp.z, 0.35f, 0.45f, 0.25f)) continue;
+                        if (IsGrassSpotBlocked(lp.x, lp.z, 0.62f, false, out _, out _, out _)) continue;
 
                         string biome = SectorToBiomeKey(ResolveBiomeSector(lp));
                         if (!TryAddGroundedFlower(biome, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 1f)) continue;
@@ -3960,7 +4950,7 @@ namespace ClassicSlimes
                 }
             }
 
-            // ---- Pass D2: Dedicated Pathside Grass & Wildflower Ribbon hugging ALL 13 carved footpaths evenly ----
+            // ---- Pass D2: Dedicated Pathside Ordinary Meadow Grass & Wildflower Ribbon hugging ALL 13 carved footpaths ----
             float totalPathLen = 0f;
             for (int p = 0; p < _paths.Count; p++)
             {
@@ -3989,24 +4979,27 @@ namespace ClassicSlimes
                         Vector3 fwd = seg / segLen;
                         Vector3 right = new Vector3(fwd.z, 0f, -fwd.x);
 
-                        int segGrassCap = Math.Max(1, Mathf.CeilToInt(TargetPathsideRibbonGrass * (segLen / totalPathLen) * 1.12f));
+                        int segGrassCap = Math.Max(2, Mathf.CeilToInt(TargetPathsideRibbonGrass * (segLen / totalPathLen) * 1.12f));
                         int segGrassPlaced = 0;
                         for (int k = 0; k < segGrassCap * 4 && segGrassPlaced < segGrassCap && pGrass < TargetPathsideRibbonGrass; k++)
                         {
                             float t = (float)rng.NextDouble();
                             int side = (k & 1) == 0 ? 1 : -1;
-                            float lat = pl.HalfWidth + 0.78f + (float)rng.NextDouble() * 2.05f;
+                            float lat = pl.HalfWidth + 0.92f + (float)rng.NextDouble() * 3.10f;
                             Vector3 lp = Vector3.Lerp(a, b, t) + right * (side * lat);
-                            if (IsInsideBiomeGrassClearCircle(lp.x, lp.z, 0.0f)) continue;
-                            if (MinDistToPathCenter(lp.x, lp.z, out float hwP) < hwP + 0.72f) continue;
-                            if (MinDistToTrackCenter(lp.x, lp.z) < trackHw + 1.25f) continue;
-                            if (IsBlockedSurfaceForPatch(lp.x, lp.z, 0.35f, 0.45f, 0.35f)) continue;
+                            bool outerBand = lat > pl.HalfWidth + 1.95f;
+                            float reqFoot = outerBand ? 0.80f : 0.60f;
+                            if (IsGrassSpotBlocked(lp.x, lp.z, reqFoot, true, out _, out _, out _)) continue;
 
                             string biome = SectorToBiomeKey(ResolveBiomeSector(lp));
-                            if (!TryAddGroundedGrass(biome, false, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 1f)) continue;
+                            bool ok = hasSculptedGrass
+                                ? TryAddGroundedSculpted(biome, outerBand ? 1 : 2, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 1.00f)
+                                : TryAddGroundedNativeGrass(biome, false, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 1f);
+                            if (!ok) continue;
                             segGrassPlaced++;
                             pGrass++;
-                            smallPlaced++;
+                            if (hasSculptedGrass) sculptedPlaced++;
+                            else nativePlaced++;
                         }
 
                         int segFlowCap = Math.Max(1, Mathf.CeilToInt(TargetPathsideRibbonFlowers * (segLen / totalPathLen) * 1.15f));
@@ -4015,12 +5008,9 @@ namespace ClassicSlimes
                         {
                             float t = (float)rng.NextDouble();
                             int side = (k & 1) == 0 ? 1 : -1;
-                            float lat = pl.HalfWidth + 0.80f + (float)rng.NextDouble() * 1.95f;
+                            float lat = pl.HalfWidth + 0.90f + (float)rng.NextDouble() * 2.15f;
                             Vector3 lp = Vector3.Lerp(a, b, t) + right * (side * lat);
-                            if (IsInsideBiomeGrassClearCircle(lp.x, lp.z, 0.0f)) continue;
-                            if (MinDistToPathCenter(lp.x, lp.z, out float hwP) < hwP + 0.72f) continue;
-                            if (MinDistToTrackCenter(lp.x, lp.z) < trackHw + 1.25f) continue;
-                            if (IsBlockedSurfaceForPatch(lp.x, lp.z, 0.35f, 0.45f, 0.35f)) continue;
+                            if (IsGrassSpotBlocked(lp.x, lp.z, 0.60f, true, out _, out _, out _)) continue;
 
                             string biome = SectorToBiomeKey(ResolveBiomeSector(lp));
                             if (!TryAddGroundedFlower(biome, lp.x, lp.z, (float)(rng.NextDouble() * 360.0), 0.98f)) continue;
@@ -4114,7 +5104,7 @@ namespace ClassicSlimes
                 }
             }
 
-            // Pack per-chunk matrix lists into <=1023 GPU-instanced batches
+            // Pack per-chunk matrix & per-instance color lists into <=1023 GPU-instanced batches with distance LOD tiering
             const int MaxPerBatch = 1023;
             for (int cIdx = 0; cIdx < ChunkCount; cIdx++)
             {
@@ -4123,6 +5113,10 @@ namespace ClassicSlimes
                 {
                     var style = _instStyles[kv.Key];
                     var list = kv.Value;
+                    chunkColors[cIdx].TryGetValue(kv.Key, out var colList);
+                    bool hasPerInstCol = style.UseColorProp && _decoUseColorMpb && _decoColorPropId != 0
+                        && colList != null && colList.Count == list.Count;
+
                     int total = list.Count;
                     int offset = 0;
                     while (offset < total)
@@ -4131,13 +5125,27 @@ namespace ClassicSlimes
                         var arr = new Il2CppStructArray<Matrix4x4>(n);
                         for (int j = 0; j < n; j++) arr[j] = list[offset + j];
 
+                        MaterialPropertyBlock mpb = null;
+                        if (hasPerInstCol)
+                        {
+                            mpb = new MaterialPropertyBlock();
+                            var cArr = new Il2CppStructArray<Vector4>(n);
+                            for (int j = 0; j < n; j++) cArr[j] = colList[offset + j];
+                            mpb.SetVectorArray(_decoColorPropId, cArr);
+                        }
+                        else if (style.UseColorProp)
+                        {
+                            mpb = GetOnesMpb(n);
+                        }
+
                         ch.InstancedBatches.Add(new InstancedBatch
                         {
                             Mesh = style.Mesh,
                             Mat = style.Mat,
                             Matrices = arr,
                             Count = n,
-                            Props = style.UseColorProp ? GetOnesMpb(n) : null,
+                            Props = mpb,
+                            MaxDistSq = style.MaxDistSq,
                         });
                         ch.GrassInstanceCount += n;
                         ch.GrassBatchCount++;
@@ -4148,160 +5156,96 @@ namespace ClassicSlimes
                 }
             }
 
-            TotalGrassPatches = largePlaced + smallPlaced;
+            SculptedGrassPatches = sculptedPlaced;
+            NativeGrassPatches = nativePlaced;
+            TotalGrassPatches = sculptedPlaced + nativePlaced;
             BiomeGrassPatches = biomePlaced;
             HillsideGrassPatches = hillPlaced;
             TotalFlowerPatches = flowerPlaced;
             TotalPebblePatches = pebblePlaced;
         }
 
-        // ------------------------------------------------------------------ fallback sculpted 3D curved grass (only if native DecoInstanceManager unavailable)
+        // ------------------------------------------------------------------ fallback sculpted 3D curved grass (only if native SR2 grass shader unavailable)
 
-        static void BuildFallbackSculptedGrass(Vector3[] verts, int[] tris, List<int> validTris, List<Vector3> validNrms,
-            List<float> cumArea, float totalArea, float radius, float cellSize)
+        static void BuildFallbackSculptedGrass(SurfaceTriPool meadowPool, SurfaceTriPool biomePool, SurfaceTriPool hillPool,
+            float radius, float cellSize)
         {
-            var tuft = BuildSculptedGrassTuftMesh();
-            var grassMat = BuildFallbackFoliageMat("IslandGrassFallback",
-                new Color(0.22f, 0.56f, 0.22f, 1f), new Color(0.44f, 0.78f, 0.30f, 1f));
-            if (grassMat == null) return;
+            if (_meadowFallbackDoubleMesh == null)
+                _meadowFallbackDoubleMesh = BuildMeadowPatchMesh("ClassicMeadow_Fallback", 24, 0.56f, 0.38f, 0.84f, 0.032f, 0.048f, 0.06f, 141999, true);
 
-            var perChunk = new List<FallbackPlacement>[ChunkCount];
-            for (int i = 0; i < ChunkCount; i++) perChunk[i] = new List<FallbackPlacement>(400);
+            var grassMat = BuildFallbackFoliageMat("IslandGrassFallback",
+                new Color(0.20f, 0.48f, 0.18f, 1f), new Color(0.46f, 0.78f, 0.28f, 1f));
+            if (grassMat == null || _meadowFallbackDoubleMesh == null) return;
+
+            var chunkLists = new List<Matrix4x4>[ChunkCount];
+            for (int i = 0; i < ChunkCount; i++) chunkLists[i] = new List<Matrix4x4>(400);
 
             var rng = new System.Random(140999);
             float trackHw = Mathf.Max(4.8f, ClassicIsland.QuicksilverTrackWidth * 0.5f);
             int placed = 0;
 
-            for (int attempt = 0; attempt < FallbackSculptedTufts * 2 && placed < FallbackSculptedTufts; attempt++)
+            void PopulatePool(SurfaceTriPool pool, int target)
             {
-                float pick = (float)(rng.NextDouble() * totalArea);
-                int lo = 0, hi = cumArea.Count - 1;
-                while (lo < hi)
+                if (pool == null || !pool.IsValid) return;
+                int done = 0;
+                for (int attempt = 0; attempt < target * 3 && done < target; attempt++)
                 {
-                    int mid = (lo + hi) >> 1;
-                    if (cumArea[mid] < pick) lo = mid + 1;
-                    else hi = mid;
-                }
-                int ti = validTris[lo];
-                Vector3 a = verts[tris[ti]], b = verts[tris[ti + 1]], c = verts[tris[ti + 2]];
-                float r1 = (float)rng.NextDouble(), r2 = (float)rng.NextDouble();
-                if (r1 + r2 > 1f) { r1 = 1f - r1; r2 = 1f - r2; }
-                Vector3 lp = a + (b - a) * r1 + (c - a) * r2;
-                if (lp.y < 1.25f) continue;
-                if (IsInsideGrassClearCircle(lp.x, lp.z, 0.15f)) continue;
-                if (IsBlockedSurfaceForPatch(lp.x, lp.z, 0.65f, 0.55f, 0.85f)) continue;
-                if (MinDistToPathCenter(lp.x, lp.z, out float hw) < hw + 0.60f) continue;
-                if (MinDistToTrackCenter(lp.x, lp.z) < trackHw + 1.4f) continue;
+                    Vector3 lp = pool.Sample(rng, out Vector3 nrm);
+                    if (lp.y < 1.30f || nrm.y < 0.64f) continue;
+                    if (IsInsideGrassClearCircle(lp.x, lp.z, 0.30f)) continue;
+                    if (IsBlockedSurfaceForPatch(lp.x, lp.z, 0.75f, 0.75f, 0.85f, 0.65f, 0.85f)) continue;
+                    if (MinDistToPathCenter(lp.x, lp.z, out float hw) < hw + 0.85f) continue;
+                    if (MinDistToTrackCenter(lp.x, lp.z) < trackHw + 1.40f) continue;
 
-                int cIdx = ChunkIndexForLocal(lp.x, lp.z, radius, cellSize);
-                perChunk[cIdx].Add(new FallbackPlacement
-                {
-                    LocalPos = lp - Vector3.up * 0.04f,
-                    Normal = validNrms[lo],
-                    Yaw = (float)(rng.NextDouble() * 360.0),
-                    Scale = 0.85f + (float)rng.NextDouble() * 0.55f,
-                    StyleIndex = 0,
-                });
-                placed++;
+                    if (!TryRaycastTerrain(lp.x, lp.z, out var hit, out var hitNrm)) continue;
+                    float slopeSin = Mathf.Sqrt(Mathf.Max(0f, 1f - hitNrm.y * hitNrm.y));
+                    Vector3 patchUp = Vector3.Slerp(Vector3.up, hitNrm, 0.78f).normalized;
+                    float sink = 0.05f + slopeSin * 0.08f;
+                    float sc = 0.96f + (float)rng.NextDouble() * 0.36f;
+                    Quaternion rot = Quaternion.FromToRotation(Vector3.up, patchUp) * Quaternion.Euler(0f, (float)(rng.NextDouble() * 360.0), 0f);
+                    Matrix4x4 mtx = Matrix4x4.TRS(new Vector3(hit.x, hit.y - sink, hit.z), rot, new Vector3(sc, sc * 1.05f, sc));
+                    chunkLists[ChunkIndexForLocal(lp.x, lp.z, radius, cellSize)].Add(mtx);
+                    done++;
+                    placed++;
+                }
             }
 
-            int vPer = tuft.Verts.Length, tPer = tuft.Tris.Length;
+            PopulatePool(meadowPool, (FallbackSculptedTufts * 65) / 100);
+            PopulatePool(biomePool, (FallbackSculptedTufts * 12) / 100);
+            PopulatePool(hillPool, (FallbackSculptedTufts * 23) / 100);
+
+            const int MaxPerBatch = 1023;
             for (int cIdx = 0; cIdx < ChunkCount; cIdx++)
             {
-                var list = perChunk[cIdx];
+                var list = chunkLists[cIdx];
                 if (list.Count == 0) continue;
                 var ch = _chunks[cIdx];
-
-                int count = list.Count;
-                var mv = new Vector3[count * vPer];
-                var mn = new Vector3[count * vPer];
-                var muv = new Vector2[count * vPer];
-                var mc = new Color[count * vPer];
-                var mt = new int[count * tPer];
-
-                for (int i = 0; i < count; i++)
+                int offset = 0;
+                while (offset < list.Count)
                 {
-                    var gp = list[i];
-                    Quaternion rot = Quaternion.FromToRotation(Vector3.up, Vector3.Slerp(Vector3.up, gp.Normal, 0.55f)) * Quaternion.Euler(0f, gp.Yaw, 0f);
-                    int vo = i * vPer, to = i * tPer;
-                    for (int v = 0; v < vPer; v++)
+                    int n = Math.Min(MaxPerBatch, list.Count - offset);
+                    var arr = new Il2CppStructArray<Matrix4x4>(n);
+                    for (int j = 0; j < n; j++) arr[j] = list[offset + j];
+                    ch.InstancedBatches.Add(new InstancedBatch
                     {
-                        mv[vo + v] = gp.LocalPos + rot * (tuft.Verts[v] * gp.Scale);
-                        mn[vo + v] = Vector3.Slerp(rot * tuft.Normals[v], gp.Normal, 0.65f).normalized;
-                        muv[vo + v] = tuft.Uvs[v];
-                        mc[vo + v] = tuft.Colors[v];
-                    }
-                    for (int t = 0; t < tPer; t++) mt[to + t] = vo + tuft.Tris[t];
+                        Mesh = _meadowFallbackDoubleMesh,
+                        Mat = grassMat,
+                        Matrices = arr,
+                        Count = n,
+                        Props = null,
+                        MaxDistSq = LodTier0DistSq,
+                    });
+                    ch.GrassInstanceCount += n;
+                    ch.GrassBatchCount++;
+                    GrassInstancedBatchCount++;
+                    _hasInstancedBatches = true;
+                    offset += n;
                 }
-
-                var mesh = new Mesh { name = $"ClassicGrassFallback_{ch.Cx}_{ch.Cz}" };
-                if (mv.Length > 65000) mesh.indexFormat = IndexFormat.UInt32;
-                mesh.vertices = mv; mesh.normals = mn; mesh.uv = muv; mesh.colors = mc; mesh.triangles = mt;
-                mesh.RecalculateBounds();
-                mesh.UploadMeshData(true);
-                _ownedMeshes.Add(mesh);
-
-                var go = new GameObject("GrassBatch_Fallback");
-                go.layer = 0;
-                go.transform.SetParent(ch.NearRoot.transform, false);
-                go.AddComponent<MeshFilter>().sharedMesh = mesh;
-                var mr = go.AddComponent<MeshRenderer>();
-                mr.sharedMaterial = grassMat;
-                mr.shadowCastingMode = ShadowCastingMode.Off;
-                mr.receiveShadows = true;
-
-                ch.GrassInstanceCount += count;
-                ch.GrassBatchCount++;
-                GrassStaticBatchCount++;
             }
 
+            SculptedGrassPatches = placed;
             TotalGrassPatches = placed;
-            _grassSourceNote = "fallbackSculpted3D";
-        }
-
-        static RawMeshData BuildSculptedGrassTuftMesh()
-        {
-            var verts = new List<Vector3>(48);
-            var nrms = new List<Vector3>(48);
-            var uvs = new List<Vector2>(48);
-            var cols = new List<Color>(48);
-            var tris = new List<int>(96);
-
-            for (int b = 0; b < 6; b++)
-            {
-                float ang = (b * 60f + (b % 2 == 0 ? 11f : -9f)) * Mathf.Deg2Rad;
-                Vector3 dir = new Vector3(Mathf.Cos(ang), 0f, Mathf.Sin(ang));
-                Vector3 side = new Vector3(-dir.z, 0f, dir.x);
-                Vector3 root = dir * (0.05f + (b % 3) * 0.055f);
-                float h = 0.45f + (b % 3) * 0.14f;
-                float hw = 0.08f;
-                float lean = 0.20f + (b % 3) * 0.07f;
-
-                int bi = verts.Count;
-                float[] ty = { 0f, 0.36f, 0.72f };
-                float[] tw = { 1f, 0.76f, 0.42f };
-                float[] tl = { 0f, 0.16f, 0.54f };
-                for (int r = 0; r < 3; r++)
-                {
-                    Vector3 c = root + Vector3.up * (h * ty[r]) + dir * (lean * tl[r]);
-                    Vector3 n = (Vector3.up * 0.78f + dir * 0.22f).normalized;
-                    verts.Add(c - side * (hw * tw[r])); verts.Add(c + side * (hw * tw[r]));
-                    nrms.Add(n); nrms.Add(n);
-                    uvs.Add(new Vector2(0.08f, ty[r])); uvs.Add(new Vector2(0.92f, ty[r]));
-                    cols.Add(new Color(ty[r], 1f, 1f, 1f)); cols.Add(new Color(ty[r], 1f, 1f, 1f));
-                }
-                verts.Add(root + Vector3.up * h + dir * lean);
-                nrms.Add((Vector3.up * 0.72f + dir * 0.28f).normalized);
-                uvs.Add(new Vector2(0.5f, 0.98f));
-                cols.Add(Color.white);
-
-                tris.Add(bi + 0); tris.Add(bi + 2); tris.Add(bi + 1);
-                tris.Add(bi + 1); tris.Add(bi + 2); tris.Add(bi + 3);
-                tris.Add(bi + 2); tris.Add(bi + 4); tris.Add(bi + 3);
-                tris.Add(bi + 3); tris.Add(bi + 4); tris.Add(bi + 5);
-                tris.Add(bi + 4); tris.Add(bi + 6); tris.Add(bi + 5);
-            }
-            return new RawMeshData { Verts = verts.ToArray(), Normals = nrms.ToArray(), Uvs = uvs.ToArray(), Colors = cols.ToArray(), Tris = tris.ToArray() };
+            _grassSourceNote = "fallbackSculpted24bInst";
         }
 
         static Material BuildFallbackFoliageMat(string key, Color rootCol, Color tipCol)
@@ -4309,18 +5253,20 @@ namespace ClassicSlimes
             if (_fallbackMatCache.TryGetValue(key, out var cached) && cached != null && IsHealthyMaterial(cached))
                 return cached;
 
+            // Opaque GPU-instanced DefaultHDMaterial (unstripped variant, paired with double-sided tapered 3D blade mesh -> 0 alpha-clip / 0 magenta!)
             var m = Mat.Clone(key, "DefaultHDMaterial", "Newbuck", "WaterShipInBottle_Opaque");
             if (m == null) m = Mat.CloneByShader(key, "HDRP/Lit");
             if (m == null) return null;
             m.hideFlags = HideFlags.DontUnloadUnusedAsset;
+            try { m.enableInstancing = true; } catch { }
 
             var tex = Gfx.Generated(key + "_tex", 64, 64, (x, y) =>
             {
                 float u = (x + 0.5f) / 64f, v = (y + 0.5f) / 64f;
-                float d = Mathf.Abs(u - 0.5f) * 2f;
-                float bw = Mathf.Clamp01(1f - v * 0.88f) * 0.92f;
-                Color c = Color.Lerp(rootCol, tipCol, Mathf.Pow(v, 0.72f));
-                return new Color(c.r, c.g, c.b, d <= bw ? 1f : 0f);
+                float edge = Mathf.Abs(u - 0.5f) * 2f;
+                float midrib = Mathf.Exp(-edge * edge * 12f) * 0.06f;
+                Color c = Color.Lerp(rootCol, tipCol, Mathf.Pow(v, 0.70f));
+                return new Color(Mathf.Clamp01(c.r + midrib), Mathf.Clamp01(c.g + midrib), Mathf.Clamp01(c.b + midrib * 0.5f), 1f);
             }, false);
             tex.wrapMode = TextureWrapMode.Clamp;
 
@@ -4331,10 +5277,9 @@ namespace ClassicSlimes
             m.Flt("_Metallic", 0f); m.Flt("_MetallicRemapMin", 0f); m.Flt("_MetallicRemapMax", 0f);
             m.Flt("_Smoothness", 0.08f); m.Flt("_SmoothnessRemapMin", 0.08f); m.Flt("_SmoothnessRemapMax", 0.08f);
             m.Flt("_ReceivesSSR", 0f); m.Kw("_DISABLE_SSR", true);
-            m.Flt("_SurfaceType", 0f); m.Flt("_AlphaCutoffEnable", 1f); m.Flt("_AlphaCutoff", 0.45f);
-            m.Kw("_ALPHATEST_ON", true);
-            m.Flt("_DoubleSidedEnable", 1f); m.Kw("_DOUBLESIDED_ON", true); m.Flt("_CullMode", 0f);
-            m.renderQueue = 2450;
+            m.Flt("_SurfaceType", 0f); m.Flt("_AlphaCutoffEnable", 0f); m.Kw("_ALPHATEST_ON", false);
+            m.Flt("_DoubleSidedEnable", 0f); m.Kw("_DOUBLESIDED_ON", false); m.Flt("_CullMode", 2f);
+            m.renderQueue = 2225;
             m.Col("_EmissiveColor", Color.black); m.Col("_EmissiveColorLDR", Color.black);
             Visuals.Mats[key] = m;
             Mat.Track(m);
@@ -4403,17 +5348,17 @@ namespace ClassicSlimes
                 sb.AppendLine($"ClassicIslandFoliage Report (build={_lastBuildMs:F1}ms, near={NearLoadDist:F0}/{NearUnloadDist:F0}m, mid={MidLoadDist:F0}/{MidUnloadDist:F0}m)");
                 sb.AppendLine("Summary: " + DiagSummary());
                 sb.AppendLine($"Paths: {_paths.Count}, PathBorders: {_roadsideAnchors.Count}, Scatter: {_scatterAnchors.Count}, Cliffs: {_cliffAnchors.Count}, MapNodes: {_mapNodeLocals.Count}, Arches: {_archLocals.Count}, Wayposts: {_waypostLocals.Count}");
-                sb.AppendLine($"Dressing: road={RoadsideCount}, track={TracksideCount}, biomeFlora={BiomeFloraCount}, rocksTracked={_placedRocks.Count}, grassTotal={TotalGrassPatches} (biome={BiomeGrassPatches}, hillside={HillsideGrassPatches}, downgraded={_grassDowngradedCount}, slopeRej={_grassSlopeRejectedCount}), propSlopeRej={_propSlopeRejectedCount}, flowers={TotalFlowerPatches}, pebbles={TotalPebblePatches}");
+                sb.AppendLine($"Dressing: road={RoadsideCount}, track={TracksideCount}, biomeFlora={BiomeFloraCount}, rocksTracked={_placedRocks.Count}, grassTotal={TotalGrassPatches} (sculpted={SculptedGrassPatches}, native={NativeGrassPatches}, biome={BiomeGrassPatches}, hillside={HillsideGrassPatches}, downgraded={_grassDowngradedCount}, slopeRej={_grassSlopeRejectedCount}), propSlopeRej={_propSlopeRejectedCount}, flowers={TotalFlowerPatches}, pebbles={TotalPebblePatches}");
                 sb.AppendLine($"SurfaceExclusionGrids: path={_pathGrid != null} stone={_stoneGrid != null} sand={_sandGrid != null} track={_trackGrid != null} curb={_curbGrid != null}");
                 sb.AppendLine($"SceneTemplates: hero={(_heroTreeTpl != null ? _heroTreeTpl.Source : "none")} canopy={_sceneCanopyTrees.Count} bonsai={_sceneBonsaiTrees.Count} bushes={_sceneBushes.Count} rocks={_sceneRocks.Count} lamps={_sceneLamps.Count}");
                 sb.AppendLine($"InstancedStyles ({_instStyles.Count}):");
                 foreach (var st in _instStyles)
-                    sb.AppendLine($"  - {st.Key}: src={st.SourceTag} footR={st.FootprintRadius:F2} minY={st.MeshMinY:F2} mat={(st.Mat != null ? st.Mat.name : "null")} inst={(st.Mat != null && st.Mat.enableInstancing)}");
+                    sb.AppendLine($"  - {st.Key}: src={st.SourceTag} footR={st.FootprintRadius:F2} lod={Mathf.Sqrt(st.MaxDistSq):F0}m minY={st.MeshMinY:F2} mat={(st.Mat != null ? st.Mat.name : "null")} inst={(st.Mat != null && st.Mat.enableInstancing)}");
                 sb.AppendLine($"Accepted Templates ({_templates.Count}):");
                 foreach (var kv in _templates.OrderBy(k => k.Key))
                 {
                     var t = kv.Value;
-                    sb.AppendLine($"  + {t.Key} [{t.Source}] minY={t.LocalMinY:F2} collarY={t.TrunkCollarY:F2} h={t.LocalHeight:F2} r={t.FootprintRadius:F2} mats=[{t.MatSummary}]");
+                    sb.AppendLine($"  + {t.Key} [{t.Source}] minY={t.LocalMinY:F2} collarY={t.TrunkCollarY:F2} h={t.LocalHeight:F2} r={t.FootprintRadius:F2} cols={t.SolidColliderCount}({t.ColliderNote ?? "none"}) mats=[{t.MatSummary}]");
                 }
                 if (_rejectedTemplates.Count > 0)
                     sb.AppendLine($"Rejected Templates ({_rejectedTemplates.Count}): {string.Join(", ", _rejectedTemplates.OrderBy(x => x))}");

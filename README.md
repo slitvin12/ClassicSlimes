@@ -42,7 +42,7 @@
 
 1. Закрой игру и сделай копию сохранений. Если уже есть папка `UserData\ClassicSlimes`, скопируй и её.
 2. Установи MelonLoader. Запусти игру один раз и закрой, чтобы появилась папка `Mods`.
-3. [Скачай ZIP с модом и CottonForge 0.3.3](https://github.com/slitvin12/ClassicSlimes/releases/download/v1.4.0/ClassicSlimes-1.4.0-with-CottonForge-0.3.3.zip) (27,9 МБ). Распакуй оба файла прямо в `Slime Rancher 2\Mods`. При обновлении замени старые версии.
+3. [Скачай ZIP с модом и CottonForge 0.3.3](https://github.com/slitvin12/ClassicSlimes/releases/download/v1.4.0/ClassicSlimes-1.4.0-with-CottonForge-0.3.3.zip) (28,0 МБ). Распакуй оба файла прямо в `Slime Rancher 2\Mods`. При обновлении замени старые версии.
 4. Запусти игру. В первый раз создание ларго может занять ещё около десяти секунд.
 
 ```text
@@ -62,7 +62,7 @@ Slime Rancher 2/
 <details>
 <summary><b>Как играть вместе и с другими модами?</b></summary>
 
-Кооператив работает через Lycoreia 2.0 или 2.1.0-rc4. Установите мод у каждого игрока. Для телепортов на остров из меню подходит [Creator Toolkit 0.10.1+](https://github.com/slitvin12/SR2-CreatorToolkit). См. [совместимость и ограничения](docs/MANUAL.md#совместимость-с-другими-модами).
+Кооператив работает через Lycoreia 2.0, 2.1.0-rc4 или 2.2.0-rc1. Установите мод у каждого игрока. Для телепортов на остров из меню подходит [Creator Toolkit 0.10.1+](https://github.com/slitvin12/SR2-CreatorToolkit). См. [совместимость и ограничения](docs/MANUAL.md#совместимость-с-другими-модами).
 
 </details>
 

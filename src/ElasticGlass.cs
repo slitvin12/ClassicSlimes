@@ -21,9 +21,24 @@ namespace ClassicSlimes
     {
         static readonly List<ElasticGlassRig> Live = new();
         static readonly HashSet<string> Unreadable = new();
-        static readonly HashSet<int> BakeOk = new(), BakeNo = new();
+        static readonly HashSet<IntPtr> BakeOk = new(), BakeNo = new();
         internal static bool Show = true;
         internal static double TotalMs;
+
+        internal static void ClearSession()
+        {
+            for (int i = Live.Count - 1; i >= 0; i--)
+                try { Live[i]?.Dispose(); } catch { }
+            Live.Clear();
+            Unreadable.Clear();
+            BakeOk.Clear();
+            BakeNo.Clear();
+            _irisFrame = -1;
+            TotalMs = 0d;
+        }
+
+        static bool IsFinite(Vector4 v) =>
+            float.IsFinite(v.x) && float.IsFinite(v.y) && float.IsFinite(v.z) && float.IsFinite(v.w);
         static readonly int HeldId = Shader.PropertyToID("_HeldInVac");
         static readonly int AlphaId = Shader.PropertyToID("_AlphaVertexOffset");
         readonly Transform _root;
@@ -46,7 +61,8 @@ namespace ClassicSlimes
             var seen = new HashSet<IntPtr>();
             foreach (var r in _root.GetComponentsInChildren<Renderer>(true))
             {
-                if (r == null) continue;
+                if (r == null || r.WasCollected) continue;
+                if (r.name == "MosaicElasticGlass" || r.name == SlimeFacets.CoatName) continue;
                 var m = r.sharedMaterial;
                 if (m == null) continue;
                 if (m.name == "QuantumHoloBody") { seen.Add(r.Pointer); continue; }
@@ -77,15 +93,23 @@ namespace ClassicSlimes
                 for (int i = _coats.Count - 1; i >= 0; i--)
                 {
                     var c = _coats[i];
-                    if (c.Source == null || c.Source.Pointer != r.Pointer) continue;
-                    if (c.Original == src && c.Facet == facet && (!facet || c.Version == SlimeFacets.Version)) { c.Material = m; found = true; }
+                    if (c.Source == null || c.Source.WasCollected || c.Source.Pointer != r.Pointer) continue;
+                    bool shellAlive = !c.Facet || c.Shell == null || c.Shell.Mesh != null;
+                    if (c.Renderer != null && !c.Renderer.WasCollected && shellAlive && c.Original == src && c.Facet == facet && (!facet || c.Version == SlimeFacets.Version))
+                    {
+                        c.Material = m;
+                        found = true;
+                    }
                     else { c.Dispose(); _coats.RemoveAt(i); }
                 }
                 if (!found) _coats.Add(new Coat(r, skin, src, m, gpu, facet ? _root : null));
             }
             for (int i = _coats.Count - 1; i >= 0; i--)
-                if (_coats[i].Source == null || !seen.Contains(_coats[i].Source.Pointer))
-                { _coats[i].Dispose(); _coats.RemoveAt(i); }
+            {
+                var c = _coats[i];
+                if (c.Source == null || c.Source.WasCollected || c.Renderer == null || c.Renderer.WasCollected || !seen.Contains(c.Source.Pointer))
+                { c.Dispose(); _coats.RemoveAt(i); }
+            }
         }
 
         /// <summary>
@@ -95,7 +119,7 @@ namespace ClassicSlimes
         /// </summary>
         static bool CanBake(SkinnedMeshRenderer skin, Mesh src)
         {
-            int id = src.GetInstanceID();
+            IntPtr id = src.Pointer;
             if (BakeOk.Contains(id)) return true;
             if (BakeNo.Contains(id)) return false;
             bool ok = false;
@@ -166,6 +190,12 @@ namespace ClassicSlimes
             for (int i = Live.Count - 1; i >= 0; i--)
             {
                 var rig = Live[i];
+                if (rig == null || rig._root == null || rig._root.WasCollected)
+                {
+                    if (rig != null) try { rig.Dispose(); } catch { Live.RemoveAt(i); }
+                    else Live.RemoveAt(i);
+                    continue;
+                }
                 if (rig._failed) continue;
                 try
                 {
@@ -176,10 +206,14 @@ namespace ClassicSlimes
                     if (valid)
                     {
                         var c = centres[ix]; var n = normals[ix]; var s = positions[ix]; var o = offsets[ix];
-                        w.Center = Vec(c); w.Normal = Vec(n); w.Surface = Vec(s); w.Delta = Vec(o) - w.Center;
-                        w.Radius = c.w * w.Influence; w.Squash = n.w > 0f ? n.w * s.w : 0f; w.Wobble = o.w > 0f;
-                        w.Dir = Unit(w.Delta); w.UnitNormal = Unit(w.Normal);
-                        w.NormalSq = V.Dot(w.Normal, w.Normal);
+                        if (IsFinite(c) && IsFinite(n) && IsFinite(s) && IsFinite(o))
+                        {
+                            w.Center = Vec(c); w.Normal = Vec(n); w.Surface = Vec(s); w.Delta = Vec(o) - w.Center;
+                            w.Radius = c.w * w.Influence; w.Squash = n.w > 0f ? n.w * s.w : 0f; w.Wobble = o.w > 0f;
+                            w.Dir = Unit(w.Delta); w.UnitNormal = Unit(w.Normal);
+                            w.NormalSq = V.Dot(w.Normal, w.Normal);
+                        }
+                        else valid = false;
                     }
                     rig.Tick(w, valid);
                     rig._errors = 0;
@@ -207,28 +241,42 @@ namespace ClassicSlimes
             _vertices = 0; _maxWarp = 0f;
             foreach (var c in _coats)
             {
-                if (c.Source == null || c.Renderer == null) continue;
+                if (c.Source == null || c.Source.WasCollected || c.Renderer == null || c.Renderer.WasCollected || c.Transform == null)
+                {
+                    _scanAt = 0f;
+                    continue;
+                }
                 // Unity LOD culling does NOT change Renderer.enabled. Mirror actual source visibility;
                 // otherwise three inactive, unskinned low-detail spheres would also draw a rigid clear coat.
                 bool holo = c.Source.sharedMaterial != null && c.Source.sharedMaterial.name == "QuantumHoloBody";
                 bool draw = Show && !holo && c.Source.enabled && c.Source.gameObject.activeInHierarchy && !c.Source.forceRenderingOff && (c.InLodGroup || c.Source.isVisible);
                 c.Renderer.enabled = draw;
                 if (!draw || c.Gpu) continue;
+                if (c.Shell != null && c.Shell.Mesh == null) { c.Renderer.enabled = false; _scanAt = 0f; continue; }
                 c.Source.GetPropertyBlock(c.Properties);
-                bool held = c.Properties.HasFloat(HeldId) ? c.Properties.GetFloat(HeldId) != 0f : c.Material.HasProperty(HeldId) && c.Material.GetFloat(HeldId) != 0f;
-                float alpha = c.Properties.HasFloat(AlphaId) ? c.Properties.GetFloat(AlphaId) : c.Material.HasProperty(AlphaId) ? c.Material.GetFloat(AlphaId) : 0f;
+                var mat = c.Material;
+                bool held = c.Properties.HasFloat(HeldId) ? c.Properties.GetFloat(HeldId) != 0f : mat != null && mat.HasProperty(HeldId) && mat.GetFloat(HeldId) != 0f;
+                float alpha = c.Properties.HasFloat(AlphaId) ? c.Properties.GetFloat(AlphaId) : mat != null && mat.HasProperty(AlphaId) ? mat.GetFloat(AlphaId) : 0f;
                 // useScale: true = vertices in the renderer's own local space. With false Unity keeps the
                 // transform's scale inside the vertices, and the coat (a child of that transform) gets it twice:
                 // on 2x largos that drew a second, double-size glass bubble around the slime.
                 if (c.Skin != null)
                 {
+                    var curMesh = c.Skin.sharedMesh;
+                    if (curMesh == null) { c.Renderer.enabled = false; continue; }
+                    if (curMesh != c.Original) { c.Renderer.enabled = false; _scanAt = 0f; continue; }
                     // The facet coat's bake target is not on any MeshFilter, so Resources.UnloadUnusedAssets (menu /
                     // Esc / scene load) can destroy it; rebuild instead of throwing BakeMesh(null) and losing the shell.
                     if (!c.EnsureBakeMesh()) { c.Renderer.enabled = false; continue; }
                     c.Skin.BakeMesh(c.Mesh, true);
                 }
-                else if (c.Shell == null) c.Mesh.vertices = c.Rest;
+                else if (c.Shell == null)
+                {
+                    if (!c.EnsureBakeMesh() || c.Rest == null) { c.Renderer.enabled = false; continue; }
+                    c.Mesh.vertices = c.Rest;
+                }
                 var verts = c.Skin != null || c.Shell == null ? c.Mesh.vertices : c.Rest;
+                if (verts == null || verts.Length == 0) { c.Renderer.enabled = false; continue; }
                 var vs = MemoryMarshal.Cast<Vector3, V>(verts.AsSpan());
                 var m = c.Transform.localToWorldMatrix; var inv = c.Transform.worldToLocalMatrix;
                 var localDelta = Direction(inv, w.Delta);
@@ -329,6 +377,7 @@ namespace ClassicSlimes
             internal readonly bool InLodGroup;
             readonly LODGroup _lodGroup;
             readonly GameObject _go;
+            readonly IntPtr _rendererPtr;
             internal Coat(UnityEngine.Renderer source, SkinnedMeshRenderer skin, Mesh original, Material material, bool gpu = false, Transform facets = null)
             {
                 Source = source; Skin = skin; Original = original; Material = material; Transform = source.transform; Gpu = gpu;
@@ -387,41 +436,49 @@ namespace ClassicSlimes
                 Renderer.reflectionProbeUsage = source.reflectionProbeUsage;
                 Renderer.lightProbeUsage = source.lightProbeUsage; Renderer.renderingLayerMask = source.renderingLayerMask;
                 Renderer.enabled = false;
+                _rendererPtr = Renderer != null ? Renderer.Pointer : IntPtr.Zero;
                 _lodGroup = source.GetComponentInParent<LODGroup>();
-                if (_lodGroup != null) InLodGroup = SyncLodGroup(_lodGroup, source, Renderer, true);
+                if (_lodGroup != null && Renderer != null) InLodGroup = SyncLodGroup(_lodGroup, source.Pointer, _rendererPtr, Renderer, true);
             }
 
-            static bool SyncLodGroup(LODGroup lg, Renderer match, Renderer coat, bool add)
+            static bool SyncLodGroup(LODGroup lg, IntPtr matchPtr, IntPtr coatPtr, Renderer coat, bool add)
             {
-                if (lg == null || coat == null) return false;
+                if (lg == null || coatPtr == IntPtr.Zero) return false;
                 try
                 {
                     var lods = lg.GetLODs();
                     if (lods == null || lods.Length == 0) return false;
-                    bool touched = false;
+                    bool anyChanged = false, present = false;
                     for (int i = 0; i < lods.Length; i++)
                     {
                         var lod = lods[i];
                         var rs = lod.renderers;
                         if (rs == null) continue;
                         var list = new List<Renderer>(rs.Length + 1);
-                        bool hasMatch = false, hasCoat = false;
+                        bool hasMatch = false, hasCoat = false, lodChanged = false;
                         foreach (var r in rs)
                         {
-                            if (r == null) continue;
-                            if (r.Pointer == coat.Pointer) { hasCoat = true; if (add) list.Add(r); else touched = true; continue; }
-                            if (match != null && r.Pointer == match.Pointer) hasMatch = true;
+                            if (r == null || r.WasCollected) { lodChanged = true; continue; }
+                            if (r.Pointer == coatPtr)
+                            {
+                                hasCoat = true;
+                                if (add) { list.Add(r); present = true; }
+                                else lodChanged = true;
+                                continue;
+                            }
+                            if (matchPtr != IntPtr.Zero && r.Pointer == matchPtr) hasMatch = true;
                             list.Add(r);
                         }
-                        if (add && hasMatch && !hasCoat) { list.Add(coat); touched = true; }
-                        if (touched)
+                        if (add && hasMatch && !hasCoat && coat != null) { list.Add(coat); lodChanged = true; present = true; }
+                        if (lodChanged)
                         {
                             lod.renderers = Gc.Array(list);
                             lods[i] = lod;
+                            anyChanged = true;
                         }
                     }
-                    if (touched) lg.SetLODs(lods);
-                    return touched;
+                    if (anyChanged) lg.SetLODs(lods);
+                    return add ? present : anyChanged;
                 }
                 catch { return false; }
             }
@@ -449,10 +506,10 @@ namespace ClassicSlimes
 
             public void Dispose()
             {
-                if (_lodGroup != null && InLodGroup) SyncLodGroup(_lodGroup, null, Renderer, false);
+                if (_lodGroup != null && InLodGroup) SyncLodGroup(_lodGroup, IntPtr.Zero, _rendererPtr, Renderer, false);
                 if (_go != null) Object.Destroy(_go);
                 if (Mesh != null) Object.Destroy(Mesh);
-                if (Shell?.Mesh != null) Object.Destroy(Shell.Mesh);
+                if (Shell != null && Shell.Mesh != null) Object.Destroy(Shell.Mesh);
             }
         }
     }

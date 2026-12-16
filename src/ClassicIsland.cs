@@ -576,6 +576,129 @@ namespace ClassicSlimes
             return dx * dx + dz * dz;
         }
 
+        internal static float MinDistToPathsXZ(float lx, float lz)
+        {
+            float best2 = float.MaxValue;
+            for (int p = 0; p < ManifestPaths.Count; p++)
+            {
+                var poly = ManifestPaths[p];
+                if (poly == null || poly.Count < 2) continue;
+                for (int i = 0; i + 1 < poly.Count; i++)
+                {
+                    var a = poly[i];
+                    var b = poly[i + 1];
+                    float d2 = DistSqToSegXZ(lx, lz, a.x, a.z, b.x, b.z);
+                    if (d2 < best2) best2 = d2;
+                }
+            }
+            return best2 < float.MaxValue * 0.5f ? Mathf.Sqrt(best2) : 999f;
+        }
+
+        internal static float MinDistToTrackXZ(float lx, float lz)
+        {
+            int n = ManifestTrackWaypoints.Count;
+            if (n < 3) return 999f;
+            float best2 = float.MaxValue;
+            for (int i = 0; i < n; i++)
+            {
+                var a = ManifestTrackWaypoints[i].pos;
+                var b = ManifestTrackWaypoints[(i + 1) % n].pos;
+                float d2 = DistSqToSegXZ(lx, lz, a.x, a.z, b.x, b.z);
+                if (d2 < best2) best2 = d2;
+            }
+            return best2 < float.MaxValue * 0.5f ? Mathf.Sqrt(best2) : 999f;
+        }
+
+        // Fast 32x32 XZ spatial lookup over island_surf_stone triangles for courtyard tree planters & boulder/audit checks
+        const int StoneGridN = 32;
+        static List<int>[] _stoneCells;
+        static Vector3[] _stoneVerts;
+        static int[] _stoneTris;
+        static float _stoneGridRad = 320f;
+        static bool _stoneGridBuilt;
+
+        static void EnsureStonePlazaGrid()
+        {
+            if (_stoneGridBuilt) return;
+            _stoneGridBuilt = true;
+            if (Res.Bytes("island_surf_stone.csm") == null) return;
+            if (!Res.Data.TryGetValue("island_surf_stone", out var data))
+            {
+                Res.Mesh("island_surf_stone");
+                if (!Res.Data.TryGetValue("island_surf_stone", out data)) return;
+            }
+            if (data.v == null || data.t == null || data.t.Length < 3) return;
+            _stoneVerts = data.v;
+            _stoneTris = data.t;
+            _stoneGridRad = Mathf.Max(140f, IslandRadius + 8f);
+            _stoneCells = new List<int>[StoneGridN * StoneGridN];
+            float inv = StoneGridN / (_stoneGridRad * 2f);
+            for (int t = 0; t + 2 < _stoneTris.Length; t += 3)
+            {
+                var a = _stoneVerts[_stoneTris[t]];
+                var b = _stoneVerts[_stoneTris[t + 1]];
+                var c = _stoneVerts[_stoneTris[t + 2]];
+                float loX = Mathf.Min(a.x, Mathf.Min(b.x, c.x)) - 2.0f;
+                float hiX = Mathf.Max(a.x, Mathf.Max(b.x, c.x)) + 2.0f;
+                float loZ = Mathf.Min(a.z, Mathf.Min(b.z, c.z)) - 2.0f;
+                float hiZ = Mathf.Max(a.z, Mathf.Max(b.z, c.z)) + 2.0f;
+                int x0 = Mathf.Clamp(Mathf.FloorToInt((loX + _stoneGridRad) * inv), 0, StoneGridN - 1);
+                int x1 = Mathf.Clamp(Mathf.FloorToInt((hiX + _stoneGridRad) * inv), 0, StoneGridN - 1);
+                int z0 = Mathf.Clamp(Mathf.FloorToInt((loZ + _stoneGridRad) * inv), 0, StoneGridN - 1);
+                int z1 = Mathf.Clamp(Mathf.FloorToInt((hiZ + _stoneGridRad) * inv), 0, StoneGridN - 1);
+                for (int gz = z0; gz <= z1; gz++)
+                {
+                    int row = gz * StoneGridN;
+                    for (int gx = x0; gx <= x1; gx++)
+                    {
+                        var list = _stoneCells[row + gx];
+                        if (list == null) { list = new List<int>(8); _stoneCells[row + gx] = list; }
+                        list.Add(t);
+                    }
+                }
+            }
+        }
+
+        static bool PointInTriXZ(float px, float pz, float ax, float az, float bx, float bz, float cx, float cz)
+        {
+            float v0x = cx - ax, v0z = cz - az;
+            float v1x = bx - ax, v1z = bz - az;
+            float v2x = px - ax, v2z = pz - az;
+            float den = v0x * v1z - v1x * v0z;
+            if (Mathf.Abs(den) < 1e-8f) return false;
+            float inv = 1f / den;
+            float u = (v2x * v1z - v1x * v2z) * inv;
+            float w = (v0x * v2z - v2x * v0z) * inv;
+            return u >= -1e-4f && w >= -1e-4f && (u + w) <= 1.0001f;
+        }
+
+        internal static bool IsPointOnStonePlaza(float lx, float lz, float pad = 0f)
+        {
+            EnsureStonePlazaGrid();
+            if (_stoneCells == null || _stoneVerts == null || _stoneTris == null) return false;
+            float inv = StoneGridN / (_stoneGridRad * 2f);
+            int gx = Mathf.Clamp(Mathf.FloorToInt((lx + _stoneGridRad) * inv), 0, StoneGridN - 1);
+            int gz = Mathf.Clamp(Mathf.FloorToInt((lz + _stoneGridRad) * inv), 0, StoneGridN - 1);
+            var list = _stoneCells[gz * StoneGridN + gx];
+            if (list == null) return false;
+            float padSq = pad * pad;
+            for (int i = 0; i < list.Count; i++)
+            {
+                int t = list[i];
+                var a = _stoneVerts[_stoneTris[t]];
+                var b = _stoneVerts[_stoneTris[t + 1]];
+                var c = _stoneVerts[_stoneTris[t + 2]];
+                if (PointInTriXZ(lx, lz, a.x, a.z, b.x, b.z, c.x, c.z)) return true;
+                if (pad > 0.01f)
+                {
+                    if (DistSqToSegXZ(lx, lz, a.x, a.z, b.x, b.z) <= padSq) return true;
+                    if (DistSqToSegXZ(lx, lz, b.x, b.z, c.x, c.z) <= padSq) return true;
+                    if (DistSqToSegXZ(lx, lz, c.x, c.z, a.x, a.z) <= padSq) return true;
+                }
+            }
+            return false;
+        }
+
         static string BuildDefaultMapNodesJson()
         {
             var ic = CultureInfo.InvariantCulture;
@@ -778,7 +901,7 @@ namespace ClassicSlimes
         {
             try
             {
-                if (!IsIslandBuilt) return;
+                if (!IsIslandBuilt || CoopCompat.IsCoopClient) return;
                 // Deduplicate double invocation from Main.PreGameSaving() + PullActorsIslandCleanupPatch.Prefix()
                 int frame = Time.frameCount;
                 if (_lastCleanupFrame == frame) return;
@@ -1737,14 +1860,30 @@ namespace ClassicSlimes
             BuildTrackWaypointsWorld();
             EnsureMinimapHeightsSampled();
 
+            // Sanitize any manifest prop/waypost/food placements that encroach on roads/track or sit on cliff lips
+            // BEFORE ClassicIslandProps.Populate() and ClassicIslandFoliage.Build() read them!
+            SanitizeManifestPlacements();
+
             // Verify downward terrain hit right away
             bool hitCenter = SampleIslandGround(LocalArrivalSpawn, out var coveHit, out var coveNrm);
             Log.Msg($"[island] built ({reason}) at {IslandOrigin} r={IslandRadius:0}m, colTris={colMesh.triangles.Length / 3} visTris={visTris} surfs={SurfaceMeshCount} trackPts={QuicksilverTrackWaypoints.Length}, coveHit={hitCenter} y={(hitCenter ? coveHit.y : -999f):F2} nrmY={(hitCenter ? coveNrm.y : 0f):F2}, sea={_seaCoverageNote}, killOverlaps={_killTriggerOverlaps}");
 
-            // 2. Island Return Portal at Arrival Cove Plaza
+            // 2. Island Return Portal at Arrival Cove Plaza (multi-point grounded, strictly upright, zero floating base corner)
             Vector3 islandPortalWorld = IslandOrigin + LocalArrivalPortal;
             if (SampleIslandGround(LocalArrivalPortal, out var ipHit, out _))
-                islandPortalWorld = ipHit;
+            {
+                float minPortalGroundY = ipHit.y;
+                for (int k = 0; k < 8; k++)
+                {
+                    float a = k * 45f * Mathf.Deg2Rad;
+                    var probe = new Vector3(LocalArrivalPortal.x + Mathf.Cos(a) * 2.95f, LocalArrivalPortal.y, LocalArrivalPortal.z + Mathf.Sin(a) * 2.95f);
+                    if (SampleIslandGround(probe, out var ph, out _) && ph.y < minPortalGroundY)
+                        minPortalGroundY = ph.y;
+                }
+                // island_portal_arch.csm base skirt plunges to -0.65 m -> guarantee bottom sits >= 0.25 m underground at all 8 perimeter points
+                float maxAllowedY = minPortalGroundY - 0.25f - (-0.65f);
+                islandPortalWorld = new Vector3(ipHit.x, Mathf.Min(ipHit.y, maxAllowedY), ipHit.z);
+            }
             IslandPortalPos = islandPortalWorld;
             IslandPortalYaw = LocalArrivalPortalYaw;
             var islandPortalGo = BuildPortalVisual("ClassicIsland_ReturnPortal", IslandRoot.transform, IslandPortalPos, IslandPortalYaw, false, out _islandVortexDisc, out _islandHumSectr, out _islandHumFallback);
@@ -1965,7 +2104,7 @@ namespace ClassicSlimes
             return root != null && root.name != null && root.name.StartsWith("ClassicSlimes_", StringComparison.Ordinal);
         }
 
-        static bool RaycastWorldGroundExcludingMod(Vector3 origin, float maxDist, out RaycastHit bestHit)
+        internal static bool RaycastWorldGroundExcludingMod(Vector3 origin, float maxDist, out RaycastHit bestHit)
         {
             bestHit = default;
             var hits = Physics.RaycastAll(origin, Vector3.down, maxDist, U.GroundMask, QueryTriggerInteraction.Ignore);
@@ -1998,10 +2137,177 @@ namespace ClassicSlimes
             return false;
         }
 
+        static void SanitizeManifestPlacements()
+        {
+            if (TerrainCollider == null) return;
+
+            var occupied = new List<(Vector2 pos, float rad)>(128);
+            occupied.Add((new Vector2(LocalArrivalPortal.x, LocalArrivalPortal.z), 12.5f));
+            occupied.Add((new Vector2(LocalArrivalSpawn.x, LocalArrivalSpawn.z), 6.0f));
+            foreach (var mn in ManifestMapNodes)
+                occupied.Add((new Vector2(mn.LocalPos.x, mn.LocalPos.z), 5.2f));
+            foreach (var ar in ManifestRuinArches)
+                occupied.Add((new Vector2(ar.LocalPos.x, ar.LocalPos.z), 5.2f));
+            foreach (var g in ManifestGates)
+                occupied.Add((new Vector2(g.LocalPos.x, g.LocalPos.z), 7.2f));
+
+            bool EvaluateSpot(Vector3 cand, float footR, float minPathD, float minTrackD, float maxSlopeDeg, float maxDrop,
+                List<(Vector2 pos, float rad)> occ, float selfClearR, out float groundY, out float slopeDeg, out float drop)
+            {
+                groundY = 0f; slopeDeg = 90f; drop = 99f;
+                if (MinDistToPathsXZ(cand.x, cand.z) < minPathD) return false;
+                if (MinDistToTrackXZ(cand.x, cand.z) < minTrackD) return false;
+                for (int i = 0; i < occ.Count; i++)
+                {
+                    float dx = cand.x - occ[i].pos.x;
+                    float dz = cand.z - occ[i].pos.y;
+                    float md = occ[i].rad + selfClearR;
+                    if (dx * dx + dz * dz < md * md) return false;
+                }
+                if (!SampleIslandGround(cand, out var cHit, out var cNrm)) return false;
+                if (cHit.y < IslandOrigin.y + 2.2f) return false;
+                slopeDeg = Mathf.Acos(Mathf.Clamp(cNrm.y, -1f, 1f)) * Mathf.Rad2Deg;
+                if (slopeDeg > maxSlopeDeg) return false;
+                float minY = cHit.y, maxY = cHit.y;
+                for (int k = 0; k < 8; k++)
+                {
+                    float a = k * 45f * Mathf.Deg2Rad;
+                    var p = new Vector3(cand.x + Mathf.Cos(a) * footR, cand.y, cand.z + Mathf.Sin(a) * footR);
+                    if (!SampleIslandGround(p, out var h, out _)) return false;
+                    if (h.y < minY) minY = h.y;
+                    if (h.y > maxY) maxY = h.y;
+                }
+                drop = cHit.y - minY;
+                float rise = maxY - cHit.y;
+                if (drop > maxDrop || rise > maxDrop + 0.18f) return false;
+                groundY = cHit.y - IslandOrigin.y;
+                return true;
+            }
+
+            bool RelocateIfNeeded(SpotEntry sp, float footR, float minPathD, float minTrackD, float maxSlopeDeg, float maxDrop, float selfClearR, float maxSearchR)
+            {
+                if (EvaluateSpot(sp.LocalPos, footR, minPathD, minTrackD, maxSlopeDeg, maxDrop, occupied, selfClearR, out _, out _, out _))
+                    return false;
+
+                float[] rings = { 1.6f, 2.8f, 4.2f, 5.8f, 7.6f, 9.6f, 11.5f };
+                bool found = false;
+                Vector3 best = sp.LocalPos;
+                float bestScore = float.MaxValue;
+                for (int ri = 0; ri < rings.Length; ri++)
+                {
+                    float r = rings[ri];
+                    if (r > maxSearchR) break;
+                    int steps = 16;
+                    for (int k = 0; k < steps; k++)
+                    {
+                        float a = (k * (360f / steps) + ri * 11.25f) * Mathf.Deg2Rad;
+                        var cand = new Vector3(sp.LocalPos.x + Mathf.Cos(a) * r, sp.LocalPos.y, sp.LocalPos.z + Mathf.Sin(a) * r);
+                        if (!EvaluateSpot(cand, footR, minPathD, minTrackD, maxSlopeDeg, maxDrop, occupied, selfClearR, out float gy, out float sl, out float dr))
+                            continue;
+                        float score = r + sl * 0.25f + dr * 3.0f;
+                        if (score < bestScore)
+                        {
+                            bestScore = score;
+                            best = new Vector3(cand.x, gy, cand.z);
+                            found = true;
+                        }
+                    }
+                    if (found && r >= 4.2f) break;
+                }
+                if (found)
+                {
+                    sp.LocalPos = best;
+                    return true;
+                }
+                return false;
+            }
+
+            int movedWayposts = 0, movedMonoliths = 0, movedFoods = 0;
+
+            // 1. Wayposts: keep strictly outside the 10m track curbs (>= 7.2 m) and clear of walking path decks (>= 3.35 m) on gentle verges
+            for (int i = 0; i < ManifestWayposts.Count; i++)
+            {
+                var wp = ManifestWayposts[i];
+                if (RelocateIfNeeded(wp, 0.58f, 3.35f, 7.2f, 14.5f, 0.26f, 1.0f, 9.6f))
+                    movedWayposts++;
+                occupied.Add((new Vector2(wp.LocalPos.x, wp.LocalPos.z), 1.4f));
+            }
+
+            // 2. Monoliths & crystals: keep clear of walking paths (>= 3.65 m) and track (>= 7.2 m)
+            for (int i = 0; i < ManifestProps.Count; i++)
+            {
+                var pr = ManifestProps[i];
+                string kl = (pr.Kind ?? "").ToLowerInvariant();
+                if (kl.Contains("arch") || kl.Contains("waypost") || kl.Contains("signpost")) continue;
+                bool isCrystal = kl.Contains("crystal") || kl.Contains("spire");
+                if (!isCrystal)
+                {
+                    if (RelocateIfNeeded(pr, 1.05f * Mathf.Clamp(pr.Scale, 0.7f, 1.8f), 3.65f, 7.2f, 28.5f, 0.65f, 1.4f, 7.6f))
+                        movedMonoliths++;
+                    occupied.Add((new Vector2(pr.LocalPos.x, pr.LocalPos.z), 1.6f));
+                }
+                else
+                {
+                    occupied.Add((new Vector2(pr.LocalPos.x, pr.LocalPos.z), 2.1f));
+                }
+            }
+
+            // 3. Food Groves: ZERO veggie beds on walking paths (fixes oca_oca_6!) and ZERO hanging on steep cliff lips (fixes silver_parsnip_5!)
+            for (int i = 0; i < ManifestFoods.Count; i++)
+            {
+                var fg = ManifestFoods[i];
+                string kl = (fg.Kind ?? "").ToLowerInvariant();
+                bool isTree = kl.Contains("lemon") || kl.Contains("pogo") || kl.Contains("cuberry");
+                float footR = isTree ? 1.15f : 1.65f;
+                float minPath = isTree ? 4.0f : 4.2f;
+                float maxSlope = isTree ? 11.5f : 10.0f;
+                float maxDrop = isTree ? 0.24f : 0.25f;
+                if (RelocateIfNeeded(fg, footR, minPath, 7.6f, maxSlope, maxDrop, 2.2f, 11.5f))
+                    movedFoods++;
+                occupied.Add((new Vector2(fg.LocalPos.x, fg.LocalPos.z), 2.6f));
+            }
+
+            if (movedWayposts + movedMonoliths + movedFoods > 0)
+                Log.Msg($"[island] sanitized manifest placements: wayposts={movedWayposts}, monoliths={movedMonoliths}, foods={movedFoods}");
+        }
+
+        static Vector3 ComputePortalPlinthPos(Vector3 groundPt, float yaw, bool hasPlinth)
+        {
+            if (!hasPlinth) return groundPt + Vector3.up * -0.06f;
+
+            // island_portal_plinth.csm steps descend cleanly from z=-0.02 down to Step 5 at z=-0.66 (y=+6.64m forward),
+            // while its circular battered stone retaining foundation plunges to z=-3.00m.
+            // Lift the deck so Step 5 lands flush ABOVE Conservatory grass (zero grass poking through steps, zero cliff air gap!).
+            var rot = Quaternion.Euler(0f, yaw, 0f);
+            var fwd = rot * Vector3.forward;
+            var right = rot * Vector3.right;
+
+            float stairGroundMax = groundPt.y;
+            Vector3[] stairProbes =
+            {
+                groundPt + fwd * 6.65f,
+                groundPt + fwd * 6.45f - right * 2.55f,
+                groundPt + fwd * 6.45f + right * 2.55f,
+                groundPt + fwd * 5.20f,
+            };
+            for (int i = 0; i < stairProbes.Length; i++)
+            {
+                if (RaycastWorldGroundExcludingMod(stairProbes[i] + Vector3.up * 6f, 16f, out var sh))
+                {
+                    if (Mathf.Abs(sh.point.y - groundPt.y) <= 1.6f && sh.point.y > stairGroundMax)
+                        stairGroundMax = sh.point.y;
+                }
+            }
+
+            float targetY = Mathf.Max(groundPt.y + 0.66f, stairGroundMax + 0.68f);
+            targetY = Mathf.Clamp(targetY, groundPt.y + 0.60f, groundPt.y + 1.06f);
+            return new Vector3(groundPt.x, targetY, groundPt.z);
+        }
+
         static void PlaceConservatoryPortal(Scene hostScene)
         {
             bool hasPlinth = Res.Bytes("island_portal_plinth.csm") != null;
-            float plinthLift = hasPlinth ? 0.36f : -0.06f;
+            float plinthLift = hasPlinth ? 0.68f : -0.06f;
 
             bool found = false;
             string chosenLabel = ScenicConservatoryPortalSpots[0].Label;
@@ -2076,7 +2382,7 @@ namespace ClassicSlimes
                         continue;
                     if (Mathf.Abs(fHit.point.y - pt.y) > 1.5f) continue;
 
-                    chosenPos = pt + Vector3.up * plinthLift;
+                    chosenPos = ComputePortalPlinthPos(pt, spot.Yaw, hasPlinth);
                     chosenYaw = spot.Yaw;
                     chosenLabel = spot.Label;
                     found = true;
@@ -2089,7 +2395,7 @@ namespace ClassicSlimes
                     var fallback = ScenicConservatoryPortalSpots[0];
                     var probe = new Vector3(fallback.Pos.x, fallback.Pos.y + 8f, fallback.Pos.z);
                     if (RaycastWorldGroundExcludingMod(probe, 20f, out var fhit) && Mathf.Abs(fhit.point.y - fallback.Pos.y) <= 2.5f)
-                        chosenPos = fhit.point + Vector3.up * plinthLift;
+                        chosenPos = ComputePortalPlinthPos(fhit.point, fallback.Yaw, hasPlinth);
                     else
                         chosenPos = fallback.Pos + Vector3.up * plinthLift;
                     chosenYaw = fallback.Yaw;
@@ -2340,7 +2646,7 @@ namespace ClassicSlimes
             if (_repopulateAfterSave > 0f && Time.unscaledTime >= _repopulateAfterSave)
             {
                 _repopulateAfterSave = 0f;
-                if (IsPlayerOnIsland())
+                if (CoopCompat.IsAnyPlayerOnIsland())
                 {
                     ClassicIslandGroves.EnsurePopulated(true);
                     ClassicIslandSpawns.EnsurePopulated(true);
@@ -2555,6 +2861,16 @@ namespace ClassicSlimes
             Vector3 livePos = livePlayer != null ? livePlayer.transform.position : serializedPos;
             bool liveOnIsland = livePlayer != null && IsInOffshoreZone(livePos);
             bool serializedOnIsland = IsInOffshoreZone(serializedPos);
+            if (CoopCompat.IsCoopClient)
+            {
+                if (liveOnIsland || serializedOnIsland)
+                {
+                    player.PlayerPos.Value = SafeConservatoryReturnPos;
+                    if (player.PlayerRotEuler != null)
+                        player.PlayerRotEuler.Value = new Vector3(0f, SafeConservatoryReturnYaw, 0f);
+                }
+                return;
+            }
             string saveKey = GetCurrentSaveKey();
 
             LoadPlayerStatesFile(false);
@@ -2607,6 +2923,7 @@ namespace ClassicSlimes
 
         static void TryBeginIslandResume(string source)
         {
+            if (CoopCompat.IsCoopClient) return;
             if (!IsIslandEnabled || !IsIslandBuilt || _saveResumeDoneForSession) return;
             string saveKey = GetCurrentSaveKey();
             // If AutoSaveDirector hasn't populated the active save name yet on early scene load, wait for OnSavedGameLoaded
@@ -3262,6 +3579,8 @@ namespace ClassicSlimes
                 case "tex":
                 case "textures":
                     return ClassicIslandProps.DumpTextures();
+                case "audit":
+                    return ClassicIslandProps.RunIslandAudit();
                 case "foodcheck":
                 case "foods":
                     return ClassicIslandGroves.FoodCheckReport();
@@ -3276,7 +3595,7 @@ namespace ClassicSlimes
                     BuildWorld(SceneManager.GetSceneByName("zoneConservatory"), "dev-rebuild");
                     return "island rebuild: " + Info();
                 default:
-                    return "island [info | lang [code|auto] | portal | save | tex | foodcheck | map <arg> | tp cove|rad|quantum|mosaic|quicksilver|glitch|portal|node_south|node_north | home | respawn | rebuild]";
+                    return "island [info | audit | lang [code|auto] | portal | save | tex | foodcheck | map <arg> | tp cove|rad|quantum|mosaic|quicksilver|glitch|portal|node_south|node_north | home | respawn | rebuild]";
             }
         }
 
@@ -3326,9 +3645,9 @@ namespace ClassicSlimes
             _portalCooldownUntil = Time.unscaledTime + 2.5f;
             if (target == "portal")
             {
-                // Place Beatrix cleanly beyond the grand 5-step plinth staircase (8.6 m), facing straight through the arch over the Slime Sea!
+                // Place Beatrix cleanly beyond the grand 5-step plinth staircase (9.2 m), facing straight through the arch over the Slime Sea!
                 var fwd = Quaternion.Euler(0f, ConservatoryPortalYaw, 0f) * Vector3.forward;
-                float viewDist = Res.Bytes("island_portal_plinth.csm") != null ? 8.6f : 7.5f;
+                float viewDist = Res.Bytes("island_portal_plinth.csm") != null ? 9.2f : 7.5f;
                 var viewPos = ConservatoryPortalPos + fwd * viewDist;
                 if (Physics.Raycast(viewPos + Vector3.up * 8f, Vector3.down, out var hit, 24f, U.GroundMask & ~(1 << 4), QueryTriggerInteraction.Ignore))
                     viewPos = hit.point + Vector3.up * 0.2f;

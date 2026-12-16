@@ -114,6 +114,7 @@ namespace ClassicSlimes
             {
                 try { FixLemonModels(); } catch { }
                 try { FixFoodRootMeshes(); } catch { }
+                try { EnsureFoodPrefabsHarvestable(); } catch { }
                 SetupPhaseLemonLoadOnly(byName);
                 return;
             }
@@ -129,8 +130,32 @@ namespace ClassicSlimes
             ClassicSlimesMod.Log.Msg($"  refreshed {n} base slime diets");
             try { FixLemonModels(); } catch (Exception e) { ClassicSlimesMod.Log.Warning("phase lemon mesh: " + e.Message); }
             try { FixFoodRootMeshes(); } catch (Exception e) { ClassicSlimesMod.Log.Warning("food root meshes: " + e.Message); }
+            try { EnsureFoodPrefabsHarvestable(); } catch (Exception e) { ClassicSlimesMod.Log.Warning("food prefabs: " + e.Message); }
             try { SetupPhaseLemon(byName); } catch (Exception e) { ClassicSlimesMod.Log.Warning("phase lemon tree: " + e); }
             try { RegisterFoodPedia(); } catch (Exception e) { ClassicSlimesMod.Log.Warning("food pedia: " + e); }
+        }
+
+        /// <summary>Ensures Oca-Oca, Silver Parsnip and Phase Lemon prefabs have enabled Vacuumable (NORMAL size), live colliders and zero broken FX shaders.</summary>
+        static void EnsureFoodPrefabsHarvestable()
+        {
+            foreach (var f in All)
+            {
+                var prefab = f.Type != null ? f.Type.prefab : null;
+                if (prefab == null) continue;
+                try
+                {
+                    var vac = prefab.GetComponent<Il2CppMonomiPark.SlimeRancher.Vacuumable>();
+                    if (vac != null)
+                    {
+                        vac.enabled = true;
+                        if (vac.Size != Il2CppMonomiPark.SlimeRancher.VacuumableSize.NORMAL) vac.Size = Il2CppMonomiPark.SlimeRancher.VacuumableSize.NORMAL;
+                    }
+                    foreach (var c in prefab.GetComponentsInChildren<Collider>(true))
+                        if (c != null && !c.isTrigger) c.enabled = true;
+                    Fx.Sanitize(prefab);
+                }
+                catch { }
+            }
         }
 
         // SR2's dormant veggieOcaoca, veggieParsnip and fruitLemon prefabs carry a dummy empty MeshFilter (sharedMesh=null)
@@ -269,15 +294,18 @@ namespace ClassicSlimes
                 bool isFx = IsFxObj(mf.gameObject, mat);
                 if (isFx)
                 {
-                    // FX Aura keeps its "fx phaseLemon" quantum agitation shader; only supply a mesh if missing.
+                    // FX Aura keeps its "fx phaseLemon" quantum agitation shader; disable if broken so it never flashes magenta.
+                    if (!Fx.HealthyMaterial(mat)) { mr.enabled = false; continue; }
                     if (all && mf.sharedMesh == null) { mf.sharedMesh = mesh; n++; }
                     continue;
                 }
+                if (mat != null && !Fx.HealthyMaterial(mat) && _lemonMat != null && Fx.HealthyMaterial(_lemonMat))
+                    mr.sharedMaterial = _lemonMat;
                 if (mf.sharedMesh != null) continue;
-                if (!LemonMat(mat))
+                if (!LemonMat(mr.sharedMaterial))
                 {
                     if (!all || (mat != null && mat.name.IndexOf("lemon", StringComparison.OrdinalIgnoreCase) < 0 && mf.name.IndexOf("SpawnJoint", StringComparison.OrdinalIgnoreCase) < 0)) continue;
-                    if (_lemonMat != null) mr.sharedMaterial = _lemonMat;
+                    if (_lemonMat != null && Fx.HealthyMaterial(_lemonMat)) mr.sharedMaterial = _lemonMat;
                 }
                 mf.sharedMesh = mesh; n++;
             }
@@ -367,6 +395,7 @@ namespace ClassicSlimes
         {
             Spots.Clear();
             Added.Clear();
+            _globalConsumedFruits.Clear();
             _logged = 0;
             PhaseTrees = 0;
             PhaseTriggers = 0;
@@ -527,6 +556,7 @@ namespace ClassicSlimes
         internal static GameObject SpawnActor(IdentifiableType t, Vector3 pos, Quaternion rot, Il2CppMonomiPark.SlimeRancher.SceneManagement.SceneGroup sceneGroup = null)
         {
             var sc = SRSingleton<SceneContext>.Instance;
+            if (t == null || sc == null || sc.RegionRegistry == null || sc.GameModel == null) return null;
             var group = sceneGroup ?? sc.RegionRegistry.CurrentSceneGroup;
             Il2CppMonomiPark.SlimeRancher.DataModel.ActorModel model = null;
             try { model = sc.GameModel.InstantiateActorModel(t, group, pos, rot, false); }
@@ -537,8 +567,11 @@ namespace ClassicSlimes
                 CoopCompat.AnnounceSpawn(go);
                 return go;
             }
-            return InstantiationHelpers.InstantiateActor(t.prefab, group, pos, rot, false, SlimeAppearance.AppearanceSaveSet.NONE,
+            if (t.prefab == null) return null;
+            var fallback = InstantiationHelpers.InstantiateActor(t.prefab, group, pos, rot, false, SlimeAppearance.AppearanceSaveSet.NONE,
                 SlimeAppearance.AppearanceSaveSet.NONE, new Il2CppSystem.Nullable<Il2CppMonomiPark.SlimeRancher.Player.AmmoSlot.AmmoMetadata>(), false, false);
+            CoopCompat.AnnounceSpawn(fallback);
+            return fallback;
         }
 
         static Material _phaseSparkMat;
@@ -609,11 +642,34 @@ namespace ClassicSlimes
             }
         }
 
+        static readonly Dictionary<string, GameObject> _sanitizedFx = new();
+        static readonly Dictionary<IntPtr, float> _globalConsumedFruits = new();
+
+        static bool HasHealthyEnabledRenderer(GameObject root)
+        {
+            if (root == null) return false;
+            foreach (var r in root.GetComponentsInChildren<Renderer>(true))
+            {
+                if (r == null || !r.enabled || !r.gameObject.activeInHierarchy) continue;
+                var mats = r.sharedMaterials;
+                if (mats == null || mats.Length == 0) continue;
+                bool ok = true;
+                for (int i = 0; i < mats.Length; i++)
+                    if (BrokenFxMat(mats[i])) { ok = false; break; }
+                if (ok) return true;
+            }
+            return false;
+        }
+
         static GameObject SanitizePhaseFx(GameObject src, string cleanName)
         {
             if (src == null) return null;
-            var copy = Fx.Kept(cleanName);
-            if (copy != null) return copy;
+            if (_sanitizedFx.TryGetValue(cleanName, out var cached))
+            {
+                if (cached == null) return null;
+                ScrubFxObject(cached);
+                return HasHealthyEnabledRenderer(cached) ? cached : null;
+            }
             var host = new GameObject(cleanName + "_Host");
             host.SetActive(false);
             Object.DontDestroyOnLoad(host);
@@ -621,6 +677,17 @@ namespace ClassicSlimes
             var clone = Object.Instantiate(src, host.transform);
             clone.name = cleanName;
             ScrubFxObject(clone);
+            // Verify at least one healthy enabled renderer survived scrubbing (otherwise fall back to clean FX Despawn)
+            bool anyHealthy = false;
+            foreach (var r in clone.GetComponentsInChildren<Renderer>(true))
+                if (r != null && r.enabled) { anyHealthy = true; break; }
+            if (!anyHealthy)
+            {
+                Object.Destroy(host);
+                _sanitizedFx[cleanName] = null;
+                return null;
+            }
+            _sanitizedFx[cleanName] = clone;
             return clone;
         }
 
@@ -631,9 +698,14 @@ namespace ClassicSlimes
                 if (fx != null)
                 {
                     var inst = FXHelpers.SpawnAndPlayFX(fx, pos, Quaternion.identity);
-                    if (inst != null) ScrubFxObject(inst);
+                    if (inst != null)
+                    {
+                        ScrubFxObject(inst);
+                        if (HasHealthyEnabledRenderer(inst)) return;
+                        Fx.Stop(inst);
+                    }
                 }
-                else Fx.Play("FX Despawn", pos, 0.55f);
+                Fx.Play("FX Despawn", pos, 0.55f);
             }
             catch (Exception e) { ClassicSlimesMod.Log.Warning("phase lemon fx: " + e.Message); }
         }
@@ -644,15 +716,20 @@ namespace ClassicSlimes
         internal static void OnPhaseTrigger(PhaseLemonTree tree, Collider col)
         {
             if (col == null || col.isTrigger || tree == null || tree.Sr == null || _lemon == null) return;
+            float now = Time.time;
+            if (now < tree.NextSwapAt) return;
             var rb = col.attachedRigidbody;
             var go = rb != null ? rb.gameObject : col.gameObject;
             if (go == null) return;
-            if (tree.ConsumedUntil.TryGetValue(go.Pointer, out float skipUntil) && Time.time < skipUntil) return;
+            if (rb != null && rb.isKinematic) return;
+            IntPtr goPtr = go.Pointer;
+            if (_globalConsumedFruits.TryGetValue(goPtr, out float gSkip) && now < gSkip) return;
+            if (tree.ConsumedUntil.TryGetValue(goPtr, out float skipUntil) && now < skipUntil) return;
             var ida = go.GetComponent<IdentifiableActor>();
             var t = ida != null ? ida.identType : null;
             if (t == null || t == _lemon || t == _phase || !InGroup(Library.fruits, t)) return;
             var vac = go.GetComponent<Il2CppMonomiPark.SlimeRancher.Vacuumable>();
-            if (vac != null && (vac.IsHeld() || vac.IsCaptive())) return;
+            if ((vac != null && (vac.IsHeld() || vac.IsCaptive())) || CoopCompat.IsHeldByRemotePlayer(go)) return;
             var fruitRc = go.GetComponent<ResourceCycle>();
             if (fruitRc != null)
             {
@@ -665,8 +742,16 @@ namespace ClassicSlimes
             var body = joint != null ? joint.connectedBody : null;
             if (Diag.Enabled && _phaseLog++ < 12)
                 ClassicSlimesMod.Log.Msg($"[phaselemon] {t.name} layer={go.layer} hit {tree.Sr.name}: ripe joint={(joint != null ? joint.name : "none")} body={(body != null ? body.name : "-")}");
-            if (body == null) return;
-            tree.ConsumedUntil[go.Pointer] = Time.time + 2.5f;
+            if (body == null || body.gameObject == null || !body.gameObject.activeInHierarchy) return;
+            tree.NextSwapAt = now + 0.18f;
+            tree.ConsumedUntil[goPtr] = now + 2.5f;
+            _globalConsumedFruits[goPtr] = now + 3.0f;
+            if (_globalConsumedFruits.Count > 64)
+            {
+                var expired = new List<IntPtr>();
+                foreach (var kv in _globalConsumedFruits) if (kv.Value <= now) expired.Add(kv.Key);
+                foreach (var k in expired) _globalConsumedFruits.Remove(k);
+            }
             Vector3 pos = joint.transform.position;
             Quaternion rot = joint.transform.rotation;
             Vector3 fruitPos = go.transform.position;
@@ -684,6 +769,7 @@ namespace ClassicSlimes
             if (lemon != null)
             {
                 FixLemon(lemon, false);
+                ClassicIslandSpawns.PrepareFoodActor(lemon);
                 try
                 {
                     var rc = lemon.GetComponent<ResourceCycle>();
@@ -706,12 +792,12 @@ namespace ClassicSlimes
         {
             get
             {
-                if (_phaseHolo != null) return _phaseHolo;
+                if (_phaseHolo != null && Fx.HealthyMaterial(_phaseHolo)) return _phaseHolo;
                 var src = Visuals.HoloMat;
-                if (src == null) return null;
+                if (src == null || !Fx.HealthyMaterial(src)) return null;
                 _phaseHolo = new Material(src) { name = "PhaseLemonHolo", hideFlags = HideFlags.DontUnloadUnusedAsset };
-                _phaseHolo.SetColor("_UnlitColor", new Color(1.6f, 1.45f, 0.5f, 1f));
-                _phaseHolo.SetTextureScale("_UnlitColorMap", new Vector2(2f, 3f));
+                _phaseHolo.Col("_UnlitColor", new Color(1.6f, 1.45f, 0.5f, 1f));
+                if (_phaseHolo.HasProperty("_UnlitColorMap")) _phaseHolo.SetTextureScale("_UnlitColorMap", new Vector2(2f, 3f));
                 return Mat.Track(_phaseHolo);
             }
         }
@@ -825,8 +911,11 @@ namespace ClassicSlimes
                     if (l.Go != null && !_swappingPhaseLemon)
                     {
                         var pos = l.Go.transform.position;
-                        if (_phaseOutFx != null) PlayFx(_phaseOutFx, pos);
-                        CoopCompat.DestroySharedActor(l.Go, "ClassicSlimes.LemonPhaseDetached", false);
+                        if (CoopCompat.IsSpawnAuthority(pos))
+                        {
+                            if (_phaseOutFx != null) PlayFx(_phaseOutFx, pos);
+                            CoopCompat.DestroySharedActor(l.Go, "ClassicSlimes.LemonPhaseDetached", false);
+                        }
                     }
                     else if (l.Go != null && l.Solid != null)
                     {
@@ -843,7 +932,7 @@ namespace ClassicSlimes
                 l.Next = now + (l.On ? U.Rand(0.05f, 0.16f) : U.Rand(0.35f, 1.4f));
                 l.Solid.enabled = l.On;
             }
-            if (_phaseHolo != null && Time.frameCount != _holoFrame)
+            if (_phaseHolo != null && Time.frameCount != _holoFrame && _phaseHolo.HasProperty("_UnlitColorMap"))
             {
                 _holoFrame = Time.frameCount;
                 if (now >= _holoJump) { _holoJump = now + U.Rand(0.08f, 0.3f); _holoOfs = new Vector2(U.Rand(0f, 1f), _holoOfs.y + U.Rand(-0.3f, 0.3f)); }
@@ -1029,6 +1118,7 @@ namespace ClassicSlimes
             sr._resourceGrowerDefinition = clone;
             string k = scene + ":" + pick.Ident;
             Added.TryGetValue(k, out int c); Added[k] = c + 1;
+            if (Spots.Count > 64) Spots.RemoveAll(x => x.sr == null);
             Spots.Add((sr, pick.Ident));
             if (Diag.Enabled && _logged++ < 8) ClassicSlimesMod.Log.Msg($"[food] {scene}/{sr.name} {def.name} -> {grow.name}");
         }
@@ -1161,8 +1251,14 @@ namespace ClassicSlimes
         internal SpawnResource Sr;
         internal readonly Dictionary<IntPtr, float> ConsumedUntil = new();
         internal readonly List<Foods.PhaseLemon> Lemons = new();
-        internal float NextScan;
+        internal float NextScan, NextSwapAt;
         bool _warned;
+
+        void OnDestroy()
+        {
+            Lemons.Clear();
+            ConsumedUntil.Clear();
+        }
 
         void OnTriggerEnter(Collider col)
         {

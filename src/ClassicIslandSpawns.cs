@@ -56,12 +56,15 @@ namespace ClassicSlimes
         const float QuicksilverHardTrackDist = 16.0f;
         const float QuicksilverHardTrackVert = 5.0f;
         const int MaxWildPlorts = 35;
+        const int MaxWildLargos = 12;
+        const int MaxTotalIslandSlimes = 72;
 
         static readonly List<TrackedActor> _actors = new();
         static readonly HashSet<IntPtr> _actorPtrs = new();
         static readonly List<GateNode> _gates = new();
         static readonly Dictionary<IntPtr, float> _plortFirstSeen = new();
         static readonly List<PlortCandidate> _plortScanBuf = new();
+        static readonly List<(GameObject Go, float DistSq)> _largoScanBuf = new();
         static readonly HashSet<IntPtr> _alivePlortPtrs = new();
         static readonly List<IntPtr> _pruneKeysBuf = new();
 
@@ -74,8 +77,12 @@ namespace ClassicSlimes
         static int _rescueCount;
         static int _qsRescueCount;
         static int _lastWildPlortCount;
+        static int _lastTotalIslandSlimes;
         static int _plortsTrimmed;
+        static int _seaFallCleaned;
         static int _lastSaveCleanFrame = -1;
+
+        static bool IsDead(GameObject go) => ReferenceEquals(go, null) || go.WasCollected || go == null;
 
         public static void RegisterGate(Vector3 worldPos, Vector3 forward, string name)
         {
@@ -91,7 +98,9 @@ namespace ClassicSlimes
             _gates.Clear();
             _plortFirstSeen.Clear();
             _plortScanBuf.Clear();
+            _largoScanBuf.Clear();
             _alivePlortPtrs.Clear();
+            _pruneKeysBuf.Clear();
             _populatedOnce = false;
             _nextMaintain = 0f;
             _nextContain = 0f;
@@ -101,7 +110,9 @@ namespace ClassicSlimes
             _rescueCount = 0;
             _qsRescueCount = 0;
             _lastWildPlortCount = 0;
+            _lastTotalIslandSlimes = 0;
             _plortsTrimmed = 0;
+            _seaFallCleaned = 0;
             _lastSaveCleanFrame = -1;
         }
 
@@ -278,12 +289,13 @@ namespace ClassicSlimes
             _populatedOnce = true;
             var p = U.Player;
             if (p != null) UpdateHibernationImmediate(p.transform.position);
+            else if (CoopCompat.IsRemotePlayerNearIsland()) UpdateHibernationImmediate(CoopCompat.NearestPlayerPos(ClassicIsland.IslandOrigin));
         }
 
         public static void UpdateHibernationImmediate(Vector3 refPos)
         {
             _nextHibernateCheck = Time.time + 0.5f;
-            UpdateSectorHibernation(refPos, ClassicIsland.IsOnIsland(refPos));
+            UpdateSectorHibernation(refPos, ClassicIsland.IsOnIsland(refPos) || CoopCompat.IsRemotePlayerNearIsland());
         }
 
         static void SetActorHibernated(TrackedActor a, bool sleep)
@@ -326,15 +338,16 @@ namespace ClassicSlimes
             }
         }
 
-        static void UpdateSectorHibernation(Vector3 playerPos, bool playerHere)
+        static void UpdateSectorHibernation(Vector3 playerPos, bool anyPlayerHere)
         {
             float wake2 = SectorWakeRadius * SectorWakeRadius;
             float sleep2 = SectorSleepRadius * SectorSleepRadius;
+            bool isCoop = CoopCompat.IsCoopActive;
 
             for (int i = _actors.Count - 1; i >= 0; i--)
             {
                 var a = _actors[i];
-                if (a.Go == null)
+                if (IsDead(a.Go))
                 {
                     _actorPtrs.Remove(a.Ptr);
                     _actors.RemoveAt(i);
@@ -361,11 +374,20 @@ namespace ClassicSlimes
                 if (!a.Hibernated && IsPlayerControlledVac(a.Go))
                     continue;
 
-                float dx = pos.x - playerPos.x;
-                float dz = pos.z - playerPos.z;
-                float d2 = dx * dx + dz * dz;
+                float d2;
+                if (isCoop)
+                {
+                    float nd = CoopCompat.DistToNearestPlayer(pos);
+                    d2 = nd * nd;
+                }
+                else
+                {
+                    float dx = pos.x - playerPos.x;
+                    float dz = pos.z - playerPos.z;
+                    d2 = dx * dx + dz * dz;
+                }
 
-                if (!playerHere || d2 > sleep2)
+                if (!anyPlayerHere || d2 > sleep2)
                     SetActorHibernated(a, true);
                 else if (d2 <= wake2)
                     SetActorHibernated(a, false);
@@ -376,24 +398,26 @@ namespace ClassicSlimes
         {
             if (!ClassicIsland.Built) return;
             var player = U.Player;
-            bool playerHere = player != null && ClassicIsland.IsOnIsland(player.transform.position);
+            bool localHere = player != null && ClassicIsland.IsOnIsland(player.transform.position);
+            bool anyHere = localHere || CoopCompat.IsRemotePlayerNearIsland();
 
-            if (Time.time >= _nextHibernateCheck && player != null)
+            if (Time.time >= _nextHibernateCheck && (player != null || anyHere))
             {
                 _nextHibernateCheck = Time.time + 0.5f;
-                UpdateSectorHibernation(player.transform.position, playerHere);
+                Vector3 refPos = player != null ? player.transform.position : CoopCompat.NearestPlayerPos(ClassicIsland.IslandOrigin);
+                UpdateSectorHibernation(refPos, anyHere);
             }
 
             if (Time.time >= _nextGateCheck)
             {
                 _nextGateCheck = Time.time + 0.08f;
-                if (playerHere) UpdateQuicksilverGates();
+                if (anyHere) UpdateQuicksilverGates(localHere);
             }
 
             // Frame-deduped in ClassicIslandGroves (safe if also ticked from ClassicIsland.Tick)
             ClassicIslandGroves.Tick();
 
-            if (!playerHere) return;
+            if (!anyHere) return;
 
             if (Time.time >= _nextContain)
             {
@@ -406,8 +430,8 @@ namespace ClassicSlimes
                 _nextMaintain = Time.time + 10f;
                 PruneDeadOrCaptured();
                 PruneGateCooldowns();
-                MaintainSlimes();
                 MaintainIslandEcosystemHygiene();
+                MaintainSlimes();
             }
         }
 
@@ -424,7 +448,8 @@ namespace ClassicSlimes
 
         static bool IsPlayerControlledVac(GameObject go)
         {
-            if (go == null) return false;
+            if (IsDead(go)) return false;
+            if (CoopCompat.IsHeldByRemotePlayer(go)) return true;
             try
             {
                 var vac = go.GetComponent<Vacuumable>();
@@ -508,7 +533,8 @@ namespace ClassicSlimes
 
         static void SnapActorTo(GameObject go, Vector3 safePos, Vector3 newVel)
         {
-            if (go == null) return;
+            if (IsDead(go) || !QuicksilverGlideHelpers.IsFinite(safePos)) return;
+            if (!QuicksilverGlideHelpers.IsFinite(newVel)) newVel = Vector3.zero;
             var rb = go.GetComponent<Rigidbody>();
             if (rb != null)
             {
@@ -561,15 +587,25 @@ namespace ClassicSlimes
             for (int i = _actors.Count - 1; i >= 0; i--)
             {
                 var a = _actors[i];
-                if (a.Go == null || a.Hibernated) continue;
+                if (IsDead(a.Go) || a.Hibernated) continue;
                 if (IsPlayerControlledVac(a.Go))
                 {
                     a.StuckSeconds = 0f;
                     continue;
                 }
+                if (CoopCompat.IsCoopActive && !CoopCompat.IsLocallySimulated(a.Go)) continue;
 
                 bool isFood = a.Tag != null && a.Tag.StartsWith("food:", StringComparison.Ordinal);
                 var pos = a.Go.transform.position;
+                if (!QuicksilverGlideHelpers.IsFinite(pos))
+                {
+                    Vector3 safePos = GetSafeGroundedPos(a.HomePos, 0.45f);
+                    SnapActorTo(a.Go, safePos, Vector3.zero);
+                    a.StuckSeconds = 0f;
+                    a.LastCheckXZ = new Vector2(safePos.x, safePos.z);
+                    _rescueCount++;
+                    continue;
+                }
                 float dx = pos.x - origin.x;
                 float dz = pos.z - origin.z;
                 float localY = pos.y - origin.y;
@@ -723,7 +759,7 @@ namespace ClassicSlimes
             for (int i = _actors.Count - 1; i >= 0; i--)
             {
                 var a = _actors[i];
-                if (a.Go == null)
+                if (IsDead(a.Go))
                 {
                     _actorPtrs.Remove(a.Ptr);
                     _actors.RemoveAt(i);
@@ -787,14 +823,15 @@ namespace ClassicSlimes
             for (int i = 0; i < _actors.Count; i++)
             {
                 var a = _actors[i];
-                if (a.Go != null && string.Equals(a.Tag, tag, StringComparison.OrdinalIgnoreCase)) n++;
+                if (!IsDead(a.Go) && string.Equals(a.Tag, tag, StringComparison.OrdinalIgnoreCase)) n++;
             }
             return n;
         }
 
         static void MaintainSlimes()
         {
-            if (!CoopCompat.IsSpawnAuthority(ClassicIsland.IslandOrigin)) return;
+            if (!CoopCompat.IsIslandSpawnAuthority) return;
+            if (_lastTotalIslandSlimes >= MaxTotalIslandSlimes) return;
 
             bool xl = ClassicIsland.WorldRadius >= 200f || ClassicIsland.ManifestSlimeClusters.Count >= 15;
             var targets = new (string Slime, string Biome, int Target)[]
@@ -875,8 +912,10 @@ namespace ClassicSlimes
                         rot = Quaternion.Euler(0f, U.Rand(0f, 360f), 0f);
                     }
 
+                    if (!QuicksilverGlideHelpers.IsFinite(spawnPos)) continue;
                     var go = Foods.SpawnActor(ss.Def, spawnPos, rot);
                     if (go == null) continue;
+                    _lastTotalIslandSlimes++;
 
                     bool alreadyRadiant = false;
                     try
@@ -954,18 +993,22 @@ namespace ClassicSlimes
         }
 
         /// <summary>
-        /// Single-pass 0.1 Hz island ecosystem hygiene: purges Tarrs (sanctuary rule) and caps loose uncollected wild
-        /// plorts at <see cref="MaxWildPlorts"/> (despawning excess oldest plorts gently away from Beatrix).
+        /// Single-pass 0.1 Hz island ecosystem hygiene: purges Tarrs (sanctuary rule), cleans untracked actors that fell
+        /// below the Slime Sea kill-height, caps excess untracked wild largos (<see cref="MaxWildLargos"/>), and caps loose
+        /// uncollected wild plorts at <see cref="MaxWildPlorts"/> (despawning excess oldest plorts gently away from players).
         /// </summary>
         static void MaintainIslandEcosystemHygiene()
         {
-            if (!CoopCompat.IsSpawnAuthority(ClassicIsland.IslandOrigin)) return;
+            if (!CoopCompat.IsIslandSpawnAuthority) return;
             _plortScanBuf.Clear();
+            _largoScanBuf.Clear();
             _alivePlortPtrs.Clear();
             float now = Time.time;
             var origin = ClassicIsland.IslandOrigin;
             var player = U.Player;
             Vector3 playerPos = player != null ? player.transform.position : origin;
+            bool isCoop = CoopCompat.IsCoopActive;
+            int totalIslandSlimes = 0;
 
             try
             {
@@ -973,9 +1016,24 @@ namespace ClassicSlimes
                 {
                     if (ia == null || ia.identType == null || ia.identType.IsPlayer) continue;
                     var go = ia.gameObject;
-                    if (go == null) continue;
+                    if (IsDead(go)) continue;
                     var pos = go.transform.position;
-                    if (!ClassicIsland.IsOnIsland(pos)) continue;
+                    bool invalidPos = !QuicksilverGlideHelpers.IsFinite(pos);
+                    if (!invalidPos && !ClassicIsland.IsOnIsland(pos) && !ClassicIsland.IsInOffshoreZone(pos)) continue;
+
+                    IntPtr ptr = go.Pointer;
+                    bool isTracked = _actorPtrs.Contains(ptr);
+                    bool held = IsPlayerControlledVac(go);
+
+                    // Slime Sea kill-height cleanup for untracked actors (fallen slimes, largos, foods, plorts)
+                    if (!held && !isTracked && (invalidPos || pos.y < origin.y - 1.5f))
+                    {
+                        _plortFirstSeen.Remove(ptr);
+                        SafeDestroyActor(go, "ClassicSlimes.IslandSeaFallthrough", true);
+                        _seaFallCleaned++;
+                        continue;
+                    }
+                    if (invalidPos || !ClassicIsland.IsOnIsland(pos)) continue;
 
                     string name = ia.identType.name ?? "";
                     if (name.IndexOf("Tarr", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -984,20 +1042,32 @@ namespace ClassicSlimes
                         continue;
                     }
 
+                    var sd = ia.identType.TryCast<SlimeDefinition>();
+                    if (sd != null)
+                    {
+                        totalIslandSlimes++;
+                        if (sd.IsLargo && !isTracked && !held)
+                        {
+                            float d2;
+                            if (isCoop) { float nd = CoopCompat.DistToNearestPlayer(pos); d2 = nd * nd; }
+                            else { float dpx = pos.x - playerPos.x, dpz = pos.z - playerPos.z; d2 = dpx * dpx + dpz * dpz; }
+                            _largoScanBuf.Add((go, d2));
+                        }
+                        continue;
+                    }
+
                     bool isPlort = ia.identType.IsPlort || name.EndsWith("Plort", StringComparison.OrdinalIgnoreCase);
-                    if (!isPlort) continue;
-                    if (IsPlayerControlledVac(go)) continue;
+                    if (!isPlort || held) continue;
 
                     // Immediately clean any plort that tumbled below the shoreline into the Slime Sea
                     if (pos.y < origin.y + 0.8f)
                     {
-                        _plortFirstSeen.Remove(go.Pointer);
+                        _plortFirstSeen.Remove(ptr);
                         SafeDestroyActor(go, "ClassicSlimes.IslandPlortSeaClean", true);
                         _plortsTrimmed++;
                         continue;
                     }
 
-                    IntPtr ptr = go.Pointer;
                     _alivePlortPtrs.Add(ptr);
                     if (!_plortFirstSeen.TryGetValue(ptr, out float seenAt))
                     {
@@ -1005,18 +1075,34 @@ namespace ClassicSlimes
                         _plortFirstSeen[ptr] = seenAt;
                     }
 
-                    float dpx = pos.x - playerPos.x;
-                    float dpz = pos.z - playerPos.z;
+                    float distSq;
+                    if (isCoop) { float nd = CoopCompat.DistToNearestPlayer(pos); distSq = nd * nd; }
+                    else { float dpx = pos.x - playerPos.x, dpz = pos.z - playerPos.z; distSq = dpx * dpx + dpz * dpz; }
                     _plortScanBuf.Add(new PlortCandidate
                     {
                         Go = go,
                         Ptr = ptr,
                         SeenAt = seenAt,
-                        DistSqToPlayer = dpx * dpx + dpz * dpz,
+                        DistSqToPlayer = distSq,
                     });
                 }
             }
             catch { }
+
+            // Cap untracked wild largos so feeding cascades cannot snowball island population across long sessions
+            if (_largoScanBuf.Count > MaxWildLargos)
+            {
+                _largoScanBuf.Sort((a, b) => b.DistSq.CompareTo(a.DistSq));
+                int excessLargos = _largoScanBuf.Count - MaxWildLargos;
+                for (int i = 0; i < excessLargos; i++)
+                {
+                    var (lgo, ldistSq) = _largoScanBuf[i];
+                    if (IsDead(lgo) || ldistSq < 20f * 20f || IsPlayerControlledVac(lgo)) continue;
+                    SafeDestroyActor(lgo, "ClassicSlimes.IslandLargoCap", true);
+                    totalIslandSlimes--;
+                }
+            }
+            _lastTotalIslandSlimes = Math.Max(0, totalIslandSlimes);
 
             // Prune dead/collected/off-island entries from _plortFirstSeen
             if (_plortFirstSeen.Count > _alivePlortPtrs.Count)
@@ -1071,7 +1157,7 @@ namespace ClassicSlimes
             if (clip != null) try { AudioSource.PlayClipAtPoint(clip, pos, 0.85f); } catch { }
         }
 
-        static void UpdateQuicksilverGates()
+        static void UpdateQuicksilverGates(bool localHere)
         {
             if (_gates.Count == 0) return;
             var player = U.Player;
@@ -1083,7 +1169,7 @@ namespace ClassicSlimes
                 Vector3 aperture = g.Pos + Vector3.up * 2.4f;
 
                 // 1. Beatrix running through an energy gate (widened 6.4x5.2 m arch opening)
-                if (player != null && now >= g.PlayerCooldownUntil)
+                if (localHere && player != null && now >= g.PlayerCooldownUntil)
                 {
                     if ((pPos - aperture).sqrMagnitude <= 3.45f * 3.45f)
                     {
@@ -1095,7 +1181,7 @@ namespace ClassicSlimes
                         // Energize nearby Quicksilver slimes so the circuit lights up with Beatrix!
                         foreach (var a in _actors)
                         {
-                            if (a.Go == null || a.Hibernated || a.Tag != "Quicksilver") continue;
+                            if (IsDead(a.Go) || a.Hibernated || a.Tag != "Quicksilver") continue;
                             if ((a.Go.transform.position - g.Pos).sqrMagnitude <= 22f * 22f)
                             {
                                 var qsNear = a.Go.GetComponent<QuicksilverSlime>();
@@ -1108,8 +1194,9 @@ namespace ClassicSlimes
                 // 2. Quicksilver slimes racing through the energy arches
                 foreach (var a in _actors)
                 {
-                    if (a.Go == null || a.Hibernated || a.Tag != "Quicksilver") continue;
+                    if (IsDead(a.Go) || a.Hibernated || a.Tag != "Quicksilver") continue;
                     if (IsPlayerControlledVac(a.Go)) continue;
+                    if (CoopCompat.IsCoopActive && !CoopCompat.IsLocallySimulated(a.Go)) continue;
                     if (g.SlimeCooldown.TryGetValue(a.Ptr, out float cd) && now < cd) continue;
                     if ((a.Go.transform.position - aperture).sqrMagnitude > 4.6f * 4.6f) continue;
 
@@ -1126,11 +1213,15 @@ namespace ClassicSlimes
                             Vector3 toCenter = trackCenter - a.Go.transform.position;
                             toCenter.y = 0f;
                             if (toCenter.sqrMagnitude > 1f) toCenter = toCenter.normalized * Mathf.Clamp01(toCenter.magnitude / 8f);
-                            boostDir = (flowTan * 0.90f + toCenter * 0.25f).normalized;
+                            var blend = flowTan * 0.90f + toCenter * 0.25f;
+                            if (blend.sqrMagnitude > 1e-4f) boostDir = blend.normalized;
                         }
-                        float curSpd = new Vector2(rb.linearVelocity.x, rb.linearVelocity.z).magnitude;
+                        var curV = rb.linearVelocity;
+                        if (!QuicksilverGlideHelpers.IsFinite(curV)) curV = Vector3.zero;
+                        float curSpd = new Vector2(curV.x, curV.z).magnitude;
                         float targetSpd = Mathf.Clamp(Mathf.Max(curSpd, 16.5f), 16.5f, 20.5f);
-                        rb.linearVelocity = boostDir * targetSpd + Vector3.up * Mathf.Clamp(rb.linearVelocity.y, -1.5f, 0.25f);
+                        var nv = boostDir * targetSpd + Vector3.up * Mathf.Clamp(curV.y, -1.5f, 0.25f);
+                        if (QuicksilverGlideHelpers.IsFinite(nv)) rb.linearVelocity = nv;
                     }
                     if (player != null && (pPos - g.Pos).sqrMagnitude < 48f * 48f)
                     {
@@ -1150,6 +1241,7 @@ namespace ClassicSlimes
         /// </summary>
         public static void CleanupForSave()
         {
+            if (CoopCompat.IsCoopClient) return;
             if (_lastSaveCleanFrame == Time.frameCount) return;
             _lastSaveCleanFrame = Time.frameCount;
 
@@ -1157,6 +1249,7 @@ namespace ClassicSlimes
             DestroyTrackedWildActors(true);
             _plortFirstSeen.Clear();
             _lastWildPlortCount = 0;
+            _lastTotalIslandSlimes = 0;
         }
 
         static void DestroyTrackedWildActors(bool includeStrayInsideIsland)
@@ -1222,7 +1315,7 @@ namespace ClassicSlimes
         {
             try
             {
-                if (!ClassicIsland.IsIslandEnabled || !ClassicIsland.IsInHostGroup() || actors == null || actors.Count == 0) return;
+                if (CoopCompat.IsCoopClient || !ClassicIsland.IsIslandEnabled || !ClassicIsland.IsInHostGroup() || actors == null || actors.Count == 0) return;
 
                 int hostGroupId = -1;
                 if (saveReferenceTranslation != null)
@@ -1318,7 +1411,8 @@ namespace ClassicSlimes
 
         static void SafeDestroyActor(GameObject go, string source, bool okIfNonActor)
         {
-            if (go == null) return;
+            if (IsDead(go)) return;
+            if (CoopCompat.IsHeldByRemotePlayer(go)) return;
             // Release SquashWobbleViaShader slots BEFORE DestroyActor/SetActive(false) to guarantee 0 LateUpdate NREs
             try
             {
@@ -1349,14 +1443,15 @@ namespace ClassicSlimes
             }
             catch { }
             ClearTrails(go);
-            try { Destroyer.DestroyActor(go, source, okIfNonActor); }
+            try { CoopCompat.DestroySharedActor(go, source, okIfNonActor); }
             catch { try { Object.Destroy(go); } catch { } }
             try { if (go != null) go.SetActive(false); } catch { }
         }
 
         static bool IsHeldOrOffIsland(GameObject go)
         {
-            if (go == null) return true;
+            if (IsDead(go)) return true;
+            if (CoopCompat.IsHeldByRemotePlayer(go)) return true;
             try
             {
                 var vac = go.GetComponent<Vacuumable>();

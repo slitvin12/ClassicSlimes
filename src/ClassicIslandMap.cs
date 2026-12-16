@@ -76,6 +76,7 @@ namespace ClassicSlimes
         const float FogRevealDuration = 1.60f;
 
         static MelonLogger.Instance Log => ClassicSlimesMod.Log;
+        static bool Alive(Object o) => o != null && !o.WasCollected;
 
         // Node definitions & runtime instances
         static readonly List<MapNodeState> _nodes = new();
@@ -85,6 +86,8 @@ namespace ClassicSlimes
         // Per-save persistence (UserData/ClassicSlimes/island_map_unlocks.json — 0 bytes in vanilla .sav)
         static readonly Dictionary<string, HashSet<string>> _unlocksBySave = new(StringComparer.OrdinalIgnoreCase);
         static bool _unlockFileLoaded;
+        static bool _unlockFileIoFailed;
+        static float _nextUnlockRetry;
         static string _activeSaveKey = "";
         static float _nextSaveCheck;
 
@@ -166,7 +169,7 @@ namespace ClassicSlimes
             EnsureUnlocksSynced();
             if (string.IsNullOrEmpty(nodeId)) return false;
             string norm = NormalizeNodeId(nodeId);
-            if (_unlocksBySave.TryGetValue(_activeSaveKey, out var set) && set.Contains(norm))
+            if (!string.IsNullOrEmpty(_activeSaveKey) && _unlocksBySave.TryGetValue(_activeSaveKey, out var set) && set.Contains(norm))
                 return true;
             foreach (var n in _nodes)
                 if (string.Equals(n.Id, norm, StringComparison.OrdinalIgnoreCase))
@@ -182,7 +185,7 @@ namespace ClassicSlimes
             for (int i = 0; i < _nodes.Count; i++)
             {
                 var n = _nodes[i];
-                Vector3 pos = n.Root != null ? n.WorldPos : (ClassicIsland.IslandOrigin + n.LocalPos);
+                Vector3 pos = Alive(n.Root) ? n.WorldPos : (ClassicIsland.IslandOrigin + n.LocalPos);
                 arr[i] = (n.Id, n.NameRu, n.NameEn, pos, n.Unlocked);
             }
             return arr;
@@ -197,7 +200,7 @@ namespace ClassicSlimes
             foreach (var n in _nodes)
             {
                 if (!string.Equals(n.Id, norm, StringComparison.OrdinalIgnoreCase)) continue;
-                if (n.Root != null)
+                if (Alive(n.Root))
                     worldPos = n.WorldPos;
                 else if (ClassicIsland.Built && ClassicIsland.SampleIslandGround(n.LocalPos, out var hit, out _))
                     worldPos = hit;
@@ -224,8 +227,9 @@ namespace ClassicSlimes
             {
                 if (i > 0) sb.Append(',');
                 var n = _nodes[i];
-                Vector3 wp = n.Root != null ? n.WorldPos : (ClassicIsland.IslandOrigin + n.LocalPos);
-                if (n.Root == null && ClassicIsland.Built && ClassicIsland.SampleIslandGround(n.LocalPos, out var gh, out _))
+                bool hasRoot = Alive(n.Root);
+                Vector3 wp = hasRoot ? n.WorldPos : (ClassicIsland.IslandOrigin + n.LocalPos);
+                if (!hasRoot && ClassicIsland.Built && ClassicIsland.SampleIslandGround(n.LocalPos, out var gh, out _))
                     wp = gh;
                 sb.Append("{\"id\":\"").Append(JsonEsc(n.Id)).Append("\",");
                 sb.Append("\"nameRu\":\"").Append(JsonEsc(n.NameRu)).Append("\",");
@@ -268,11 +272,16 @@ namespace ClassicSlimes
 
         public static void Clear()
         {
+            CoopCompat.ClearSession();
             RestorePanBounds();
             DestroyMapOverlay();
             ClearWorldNodes();
+            foreach (var n in _nodes) n.Unlocked = false;
             try { ClassicIslandHud.SetNodePrompt(null); } catch { }
             _activeSaveKey = "";
+            _unlockFileLoaded = false;
+            _unlockFileIoFailed = false;
+            _nextUnlockRetry = 0f;
             _nextSaveCheck = 0f;
             _activeMapUi = null;
             _mapUiCandidates.Clear();
@@ -280,11 +289,19 @@ namespace ClassicSlimes
             _nextInteractResolve = 0f;
             _pendingAutoOpenMapAt = -1f;
             _lastTopStackUi = IntPtr.Zero;
+            _nextMapScan = 0f;
+            _forceDiscoverUntil = 0f;
+            _nextNativeProbe = 0f;
             _wasMapOpen = false;
             _autoCenterActive = false;
+            _autoCenterInitialApplied = false;
             _autoCenterFocusWholeIsland = false;
+            _autoCenterDeadline = 0f;
             _pendingFogRevealStart.Clear();
             _pendingFogRevealQueue.Clear();
+            _uiFont = null;
+            _nativeUnlockCue = null;
+            _nativeInteractEvent = null;
         }
 
         /// <summary>
@@ -310,11 +327,15 @@ namespace ClassicSlimes
                     return;
                 }
 
-                if (_nativeTemplate == null && Time.unscaledTime >= _nextNativeProbe)
+                if (!Alive(_nativeTemplate))
                 {
-                    _nextNativeProbe = Time.unscaledTime + 3.5f;
-                    if (TryHarvestNativeNodeTemplate())
-                        TryUpgradePhysicalNodesToNative();
+                    _nativeTemplate = null;
+                    if (Time.unscaledTime >= _nextNativeProbe)
+                    {
+                        _nextNativeProbe = Time.unscaledTime + 3.5f;
+                        if (TryHarvestNativeNodeTemplate())
+                            TryUpgradePhysicalNodesToNative();
+                    }
                 }
 
                 if (Time.timeScale > 0.001f)
@@ -496,43 +517,86 @@ namespace ClassicSlimes
         {
             try
             {
+                // Co-op Guest uses a single dummy local save ("coop_join_game") for every friend's world;
+                // isolate map-node unlocks by Lycoreia's per-host SessionKey so friend worlds never collide with solo saves!
+                if (CoopCompat.IsCoopClient)
+                {
+                    string sk = CoopCompat.SessionKey;
+                    return string.IsNullOrEmpty(sk) ? "" : SanitizeKey("coop_" + sk);
+                }
+
+                // Do not return "default" while on Main Menu or mid-transition before GameModel exists
+                var sc = SceneContext.Instance;
+                if (sc == null || sc.WasCollected || sc.GameModel == null)
+                    return "";
+
                 var gc = GameContext.Instance;
-                var asd = gc != null ? gc.AutoSaveDirector : null;
-                if (asd != null)
+                var asd = (gc != null && !gc.WasCollected) ? gc.AutoSaveDirector : null;
+                if (asd != null && !asd.WasCollected)
                 {
                     try
                     {
                         string n = asd.CurrentSaveGameName();
-                        if (!string.IsNullOrWhiteSpace(n)) return SanitizeKey(n);
+                        string clean = SanitizeKey(n);
+                        if (!string.IsNullOrEmpty(clean)) return clean;
                     }
                     catch { }
                     try
                     {
                         var meta = asd._currentGameMetadata;
                         if (meta != null && meta.HasValue && !string.IsNullOrWhiteSpace(meta.Value.GameName))
-                            return SanitizeKey(meta.Value.GameName);
+                        {
+                            string clean = SanitizeKey(meta.Value.GameName);
+                            if (!string.IsNullOrEmpty(clean)) return clean;
+                        }
                     }
                     catch { }
                 }
+                return "default";
             }
-            catch { }
-            return "default";
+            catch { return ""; }
         }
 
         static string SanitizeKey(string s)
         {
-            if (string.IsNullOrWhiteSpace(s)) return "default";
-            s = s.Trim();
+            if (string.IsNullOrWhiteSpace(s)) return "";
+            var sb = new StringBuilder(s.Length);
+            for (int i = 0; i < s.Length; i++)
+            {
+                char ch = s[i];
+                if (!char.IsControl(ch)) sb.Append(ch);
+            }
+            s = sb.ToString().Trim();
             if (s.EndsWith(".sav", StringComparison.OrdinalIgnoreCase))
-                s = s.Substring(0, s.Length - 4);
+                s = s.Substring(0, s.Length - 4).Trim();
+            if (s.Length == 0) return "";
             return s.Length > 96 ? s.Substring(0, 96) : s;
         }
 
         static void EnsureUnlocksSynced(bool force = false)
         {
-            if (!_unlockFileLoaded) LoadUnlocksFile();
+            bool reloaded = false;
+            if (!_unlockFileLoaded && (force || Time.unscaledTime >= _nextUnlockRetry))
+            {
+                LoadUnlocksFile();
+                reloaded = _unlockFileLoaded;
+            }
+
             string key = GetCurrentSaveKey();
-            if (!force && string.Equals(key, _activeSaveKey, StringComparison.OrdinalIgnoreCase))
+            if (string.IsNullOrEmpty(key))
+            {
+                if (!force && !reloaded && string.IsNullOrEmpty(_activeSaveKey)) return;
+                _activeSaveKey = "";
+                foreach (var n in _nodes)
+                {
+                    n.Unlocked = false;
+                    ApplyNodeVisualState(n);
+                }
+                RefreshMapOverlayVisibility();
+                return;
+            }
+
+            if (!force && !reloaded && string.Equals(key, _activeSaveKey, StringComparison.OrdinalIgnoreCase))
                 return;
 
             _activeSaveKey = key;
@@ -548,28 +612,45 @@ namespace ClassicSlimes
 
         static void LoadUnlocksFile()
         {
-            _unlockFileLoaded = true;
-            _unlocksBySave.Clear();
+            string path = UnlocksFilePath;
             try
             {
-                string path = UnlocksFilePath;
-                if (!File.Exists(path)) return;
+                if (!File.Exists(path))
+                {
+                    _unlocksBySave.Clear();
+                    _unlockFileLoaded = true;
+                    _unlockFileIoFailed = false;
+                    return;
+                }
                 string txt = File.ReadAllText(path, Encoding.UTF8);
-                if (string.IsNullOrWhiteSpace(txt)) return;
+                if (string.IsNullOrWhiteSpace(txt))
+                {
+                    _unlocksBySave.Clear();
+                    _unlockFileLoaded = true;
+                    _unlockFileIoFailed = false;
+                    return;
+                }
                 using var doc = JsonDocument.Parse(txt);
                 int schemaVer = 0;
-                if (doc.RootElement.TryGetProperty("version", out var vEl) && vEl.ValueKind == JsonValueKind.Number)
+                if (doc.RootElement.ValueKind == JsonValueKind.Object
+                    && doc.RootElement.TryGetProperty("version", out var vEl) && vEl.ValueKind == JsonValueKind.Number)
                     vEl.TryGetInt32(out schemaVer);
                 if (schemaVer < UnlocksSchemaVersion)
                 {
-                    Log.Msg($"[island-map] ignoring legacy unlocks schema v{schemaVer} (expected v{UnlocksSchemaVersion}) — starting freshly locked (0/2)");
+                    Log?.Msg($"[island-map] ignoring legacy unlocks schema v{schemaVer} (expected v{UnlocksSchemaVersion}) — starting freshly locked (0/2)");
+                    _unlocksBySave.Clear();
+                    _unlockFileLoaded = true;
+                    _unlockFileIoFailed = false;
                     return;
                 }
-                if (doc.RootElement.TryGetProperty("saves", out var savesEl) && savesEl.ValueKind == JsonValueKind.Object)
+                var parsed = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object
+                    && doc.RootElement.TryGetProperty("saves", out var savesEl) && savesEl.ValueKind == JsonValueKind.Object)
                 {
                     foreach (var prop in savesEl.EnumerateObject())
                     {
-                        if (prop.Value.ValueKind != JsonValueKind.Array) continue;
+                        string cleanKey = SanitizeKey(prop.Name);
+                        if (string.IsNullOrEmpty(cleanKey) || prop.Value.ValueKind != JsonValueKind.Array) continue;
                         var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                         foreach (var item in prop.Value.EnumerateArray())
                         {
@@ -579,18 +660,40 @@ namespace ClassicSlimes
                                 if (!string.IsNullOrEmpty(nid)) set.Add(nid);
                             }
                         }
-                        _unlocksBySave[prop.Name] = set;
+                        parsed[cleanKey] = set;
                     }
                 }
+                _unlocksBySave.Clear();
+                foreach (var kv in parsed) _unlocksBySave[kv.Key] = kv.Value;
+                _unlockFileLoaded = true;
+                _unlockFileIoFailed = false;
+            }
+            catch (JsonException je)
+            {
+                Log?.Warning("[island-map] corrupt unlocks JSON, backing up to .corrupt and starting clean: " + je.Message);
+                try { if (File.Exists(path)) File.Copy(path, path + ".corrupt", true); } catch { }
+                _unlocksBySave.Clear();
+                _unlockFileLoaded = true;
+                _unlockFileIoFailed = false;
             }
             catch (Exception e)
             {
-                Log.Warning("[island-map] failed to read unlocks JSON: " + e.Message);
+                // Transient IO lock / access error: do NOT mark loaded and do NOT overwrite disk with an empty dictionary!
+                _unlockFileIoFailed = true;
+                _unlockFileLoaded = false;
+                _nextUnlockRetry = Time.unscaledTime + 2.0f;
+                Log?.Warning("[island-map] failed to read unlocks JSON (will retry, preserving disk file): " + e.Message);
             }
         }
 
         static void SaveUnlocksFile()
         {
+            if (string.IsNullOrEmpty(_activeSaveKey)) return;
+            if (_unlockFileIoFailed)
+            {
+                Log?.Warning("[island-map] skipping unlocks JSON write because previous load hit an I/O error (preserving disk file)");
+                return;
+            }
             try
             {
                 Directory.CreateDirectory(Diag.Dir);
@@ -599,11 +702,13 @@ namespace ClassicSlimes
                 int sIdx = 0;
                 foreach (var kv in _unlocksBySave)
                 {
+                    if (string.IsNullOrWhiteSpace(kv.Key) || kv.Value == null) continue;
                     if (sIdx++ > 0) sb.Append(",\n");
                     sb.Append("    \"").Append(JsonEsc(kv.Key)).Append("\": [");
                     int nIdx = 0;
                     foreach (var id in kv.Value)
                     {
+                        if (string.IsNullOrWhiteSpace(id)) continue;
                         if (nIdx++ > 0) sb.Append(", ");
                         sb.Append('"').Append(JsonEsc(id)).Append('"');
                     }
@@ -614,12 +719,19 @@ namespace ClassicSlimes
                 string path = UnlocksFilePath;
                 string tmp = path + ".tmp";
                 File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
-                File.Copy(tmp, path, true);
-                try { File.Delete(tmp); } catch { }
+                try
+                {
+                    File.Move(tmp, path, true);
+                }
+                catch
+                {
+                    File.Copy(tmp, path, true);
+                    try { File.Delete(tmp); } catch { }
+                }
             }
             catch (Exception e)
             {
-                Log.Warning("[island-map] failed to save unlocks JSON: " + e.Message);
+                Log?.Warning("[island-map] failed to save unlocks JSON: " + e.Message);
             }
         }
 
@@ -634,26 +746,27 @@ namespace ClassicSlimes
 
         static bool TryHarvestNativeNodeTemplate()
         {
-            if (_nativeTemplate != null && ClassicIslandProps.HasHealthyMaterials(_nativeTemplate))
+            if (Alive(_nativeTemplate) && ClassicIslandProps.HasHealthyMaterials(_nativeTemplate))
                 return true;
+            _nativeTemplate = null;
 
             try
             {
                 MapNodeActivator best = null;
                 foreach (var act in Resources.FindObjectsOfTypeAll<MapNodeActivator>())
                 {
-                    if (act == null || act.gameObject == null) continue;
+                    if (!Alive(act) || !Alive(act.gameObject)) continue;
                     // Capture SR2's authentic Map Node unlock audio cue, Interact InputEvent, and Animator trigger hash!
-                    if (_nativeUnlockCue == null)
+                    if (!Alive(_nativeUnlockCue))
                     {
-                        try { if (act._onZoneUnlockCue != null) _nativeUnlockCue = act._onZoneUnlockCue; } catch { }
+                        try { if (Alive(act._onZoneUnlockCue)) _nativeUnlockCue = act._onZoneUnlockCue; } catch { }
                     }
-                    if (_nativeInteractEvent == null)
+                    if (!Alive(_nativeInteractEvent))
                     {
                         try
                         {
                             var inter = act._interactable;
-                            if (inter != null && inter.interactionInput != null)
+                            if (Alive(inter) && Alive(inter.interactionInput))
                                 _nativeInteractEvent = inter.interactionInput;
                         }
                         catch { }
@@ -671,7 +784,7 @@ namespace ClassicSlimes
                 }
                 if (best == null) return false;
 
-                if (_nativeHolder == null)
+                if (!Alive(_nativeHolder))
                 {
                     _nativeHolder = new GameObject("ClassicSlimes_MapNodeNativeHolder");
                     _nativeHolder.SetActive(false);
@@ -732,7 +845,7 @@ namespace ClassicSlimes
                 }
             }
 
-            // Strip vanilla save/activator/UI scripts; keep MeshFilter, MeshRenderer, ParticleSystem, Light, and root CapsuleCollider
+            // Strip vanilla save/activator/UI scripts and legacy colliders; BuildPhysicalNode attaches a verified solid layer-0 CapsuleCollider.
             var comps = root.GetComponentsInChildren<Component>(true);
             for (int i = comps.Length - 1; i >= 0; i--)
             {
@@ -745,8 +858,6 @@ namespace ClassicSlimes
                 if (c.TryCast<ParticleSystemRenderer>() != null) continue;
                 if (c.TryCast<Light>() != null) continue;
                 if (c.TryCast<Animator>() != null) continue;
-                var cap = c.TryCast<CapsuleCollider>();
-                if (cap != null && c.gameObject == root && !cap.isTrigger) continue;
 
                 // Strip MapNodeActivator, TechUIInteractable, IdHandler, RegionMember, hologram helper scripts, etc. (keep Animator for unlock animation!)
                 try { Object.DestroyImmediate(c); } catch { }
@@ -758,11 +869,11 @@ namespace ClassicSlimes
 
         static void TryUpgradePhysicalNodesToNative()
         {
-            if (_nativeTemplate == null || _nodesContainer == null) return;
+            if (!Alive(_nativeTemplate) || !Alive(_nodesContainer)) return;
             var p = U.Player;
             foreach (var node in _nodes)
             {
-                if (node.UsingNativeVisual || node.Root == null) continue;
+                if (node.UsingNativeVisual || !Alive(node.Root)) continue;
                 // Don't pop-swap if Beatrix is standing right next to it
                 if (p != null && Vector3.Distance(p.transform.position, node.WorldPos) < 25f) continue;
                 DestroySingleNodeVisual(node);
@@ -775,12 +886,14 @@ namespace ClassicSlimes
         static void ClearWorldNodes()
         {
             foreach (var n in _nodes) DestroySingleNodeVisual(n);
-            if (_nodesContainer != null) { Object.Destroy(_nodesContainer); _nodesContainer = null; }
+            if (Alive(_nodesContainer)) { Object.Destroy(_nodesContainer); }
+            _nodesContainer = null;
         }
 
         static void DestroySingleNodeVisual(MapNodeState n)
         {
-            if (n.Root != null) { Object.Destroy(n.Root); n.Root = null; }
+            if (Alive(n.Root)) Object.Destroy(n.Root);
+            n.Root = null;
             n.HoloRoot = null;
             n.RingA = null;
             n.RingB = null;
@@ -788,26 +901,47 @@ namespace ClassicSlimes
             n.GroundRing = null;
             n.PulseRing = null;
             n.PulseRingRenderer = null;
+            n.HoloMat = null;
+            n.BeaconMat = null;
+            n.GroundRingMat = null;
+            n.PulseMat = null;
             n.NativeActiveFx = null;
             n.NativeModelLight = null;
             n.NativeModelLightCenter = null;
             n.NativeAnimator = null;
             n.AccentLight = null;
             n.Sparkles = null;
+            n.PulseStartTime = -99f;
             n.UsingNativeVisual = false;
         }
 
         static void BuildPhysicalNode(MapNodeState node, Transform parent)
         {
             Vector3 worldPos = ClassicIsland.IslandOrigin + node.LocalPos;
-            Vector3 groundNrm = Vector3.up;
-            if (ClassicIsland.SampleIslandGround(node.LocalPos, out var hit, out var nrm))
+            bool centerHit = ClassicIsland.SampleIslandGround(node.LocalPos, out var hit, out _);
+            if (centerHit) worldPos = hit;
+
+            // Sample 8-point base footprint (cardinal ±0.58 m + diagonal ±0.42 m) and seat base below minCornerY
+            // so zero corners float on sloped terrain (maxCornerGap <= 0.00 m).
+            float minCornerY = worldPos.y;
+            const float SampleR = 0.58f;
+            const float SampleDiag = 0.42f;
+            Vector3[] footprintOffsets =
             {
-                worldPos = hit;
-                groundNrm = nrm;
+                new Vector3( SampleR, 0f,  0f), new Vector3(-SampleR, 0f,  0f),
+                new Vector3( 0f, 0f,  SampleR), new Vector3( 0f, 0f, -SampleR),
+                new Vector3( SampleDiag, 0f,  SampleDiag), new Vector3(-SampleDiag, 0f,  SampleDiag),
+                new Vector3( SampleDiag, 0f, -SampleDiag), new Vector3(-SampleDiag, 0f, -SampleDiag),
+            };
+            for (int i = 0; i < footprintOffsets.Length; i++)
+            {
+                if (ClassicIsland.SampleIslandGround(node.LocalPos + footprintOffsets[i], out var ch, out _))
+                {
+                    if (!centerHit) { worldPos = new Vector3(worldPos.x, ch.y, worldPos.z); minCornerY = ch.y; centerHit = true; }
+                    else if (ch.y < minCornerY) minCornerY = ch.y;
+                }
             }
-            float slopeSink = Mathf.Clamp((1f - groundNrm.y) * 0.45f, 0f, 0.18f);
-            worldPos -= Vector3.up * slopeSink;
+            worldPos.y = minCornerY - 0.08f;
             node.WorldPos = worldPos;
 
             var root = new GameObject("ClassicIsland_MapNode_" + node.Id);
@@ -817,17 +951,21 @@ namespace ClassicSlimes
             node.Root = root;
 
             bool builtNative = false;
-            if (_nativeTemplate != null && ClassicIslandProps.HasHealthyMaterials(_nativeTemplate))
+            if (Alive(_nativeTemplate) && ClassicIslandProps.HasHealthyMaterials(_nativeTemplate))
             {
                 try
                 {
                     var nativeInst = Object.Instantiate(_nativeTemplate, root.transform);
                     nativeInst.name = "NativeMapNodeVisual";
-                    // Native nodeMapEntry's circular base flange extends ~16 cm below its prefab origin -> lift flush onto stone tile!
-                    nativeInst.transform.localPosition = new Vector3(0f, 0.16f, 0f);
+                    nativeInst.transform.localPosition = Vector3.zero;
                     nativeInst.transform.localRotation = Quaternion.identity;
                     nativeInst.transform.localScale = Vector3.one;
                     nativeInst.SetActive(true);
+
+                    // Measure actual visual pedestal base bottom so localMinY <= 0 (seated flush at minCornerY - 0.08 m with zero air gap)
+                    float nativeMinY = MeasureSolidMeshLocalMinY(root.transform, nativeInst.transform);
+                    if (float.IsFinite(nativeMinY) && nativeMinY > 0f)
+                        nativeInst.transform.localPosition = new Vector3(0f, -nativeMinY, 0f);
 
                     node.HoloRoot = FindChildRecursive(nativeInst.transform, "MapHologram");
                     var activeFxTr = FindChildRecursive(nativeInst.transform, "Active FX");
@@ -858,16 +996,6 @@ namespace ClassicSlimes
                         BuildHologramGlobeAttachment(node, root.transform, globePos, 0.64f);
                     }
 
-                    // Ensure solid root collider exists
-                    if (root.GetComponentInChildren<Collider>(true) == null)
-                    {
-                        var cap = root.AddComponent<CapsuleCollider>();
-                        cap.center = new Vector3(0f, 0.85f, 0f);
-                        cap.radius = 0.55f;
-                        cap.height = 1.65f;
-                        cap.isTrigger = false;
-                    }
-
                     node.UsingNativeVisual = true;
                     builtNative = true;
                 }
@@ -882,9 +1010,95 @@ namespace ClassicSlimes
                 BuildSculptedStoneAstroNode(node, root.transform);
             }
 
+            // Guarantee an active, enabled, non-trigger layer-0 solid collider on every MapNode pedestal (does not block [E] XZ proximity prompt)
+            EnsureSolidMapNodeCollider(root);
+
             // Shared dramatic visuals: sky beacon beam (visible while locked), expanding unlock pulse ring, point light & sparkles
             AttachSharedNodeEffects(node, root.transform);
             ApplyNodeVisualState(node);
+        }
+
+        static float MeasureSolidMeshLocalMinY(Transform rootTr, Transform visualTr)
+        {
+            float minY = float.PositiveInfinity;
+            try
+            {
+                var rootInv = rootTr.worldToLocalMatrix;
+                var mfs = visualTr.GetComponentsInChildren<MeshFilter>(true);
+                if (mfs == null) return 0f;
+                for (int i = 0; i < mfs.Length; i++)
+                {
+                    var mf = mfs[i];
+                    if (!Alive(mf)) continue;
+                    var mr = mf.GetComponent<MeshRenderer>();
+                    if (!Alive(mr) || !mr.enabled) continue;
+                    var sm = mf.sharedMesh;
+                    if (!Alive(sm) || sm.vertexCount == 0) continue;
+                    string nl = (mf.gameObject.name ?? "").ToLowerInvariant();
+                    if (nl.Contains("lod1") || nl.Contains("lod2") || nl.Contains("lod3")
+                        || nl.Contains("shadow") || nl.Contains("vortex") || nl.Contains("spark")
+                        || nl.Contains("particle") || nl.Contains("holo") || nl.Contains("orbit")
+                        || nl.Contains("beam") || nl.Contains("pulse") || nl.Contains("beacon")
+                        || nl.Contains("shimmer") || nl.Contains("burst") || nl.Contains("glow")
+                        || nl.Contains("cone") || nl.Contains("ring"))
+                        continue;
+
+                    Matrix4x4 toRoot = rootInv * mf.transform.localToWorldMatrix;
+                    var b = sm.bounds;
+                    for (int c = 0; c < 8; c++)
+                    {
+                        var pt = b.center + Vector3.Scale(b.extents, new Vector3(
+                            (c & 1) == 0 ? -1f : 1f,
+                            (c & 2) == 0 ? -1f : 1f,
+                            (c & 4) == 0 ? -1f : 1f));
+                        float ly = toRoot.MultiplyPoint3x4(pt).y;
+                        if (ly < minY) minY = ly;
+                    }
+                }
+            }
+            catch { }
+            return float.IsFinite(minY) ? minY : 0f;
+        }
+
+        static void EnsureSolidMapNodeCollider(GameObject root)
+        {
+            if (!Alive(root)) return;
+            root.layer = 0;
+            bool hasLiveSolid = false;
+            try
+            {
+                var cols = root.GetComponentsInChildren<Collider>(true);
+                if (cols != null)
+                {
+                    var rootTr = root.transform;
+                    for (int i = 0; i < cols.Length; i++)
+                    {
+                        var c = cols[i];
+                        if (!Alive(c) || !c.enabled || c.isTrigger) continue;
+                        bool active = true;
+                        for (var cur = c.transform; cur != null && cur != rootTr; cur = cur.parent)
+                        {
+                            if (!cur.gameObject.activeSelf) { active = false; break; }
+                        }
+                        if (!active) continue;
+                        var mc = c.TryCast<MeshCollider>();
+                        if (mc != null && (!Alive(mc.sharedMesh) || mc.sharedMesh.vertexCount == 0)) continue;
+                        c.gameObject.layer = 0;
+                        hasLiveSolid = true;
+                    }
+                }
+            }
+            catch { }
+
+            if (!hasLiveSolid)
+            {
+                var cap = root.AddComponent<CapsuleCollider>();
+                cap.center = new Vector3(0f, 0.90f, 0f);
+                cap.radius = 0.55f;
+                cap.height = 1.80f;
+                cap.isTrigger = false;
+                cap.enabled = true;
+            }
         }
 
         static Transform FindChildRecursive(Transform root, string exactName)
@@ -1116,15 +1330,15 @@ namespace ClassicSlimes
 
         static void ApplyNodeVisualState(MapNodeState node)
         {
-            if (node == null || node.Root == null) return;
+            if (node == null || !Alive(node.Root)) return;
             bool unlocked = node.Unlocked;
 
             if (node.UsingNativeVisual)
             {
-                if (node.NativeActiveFx != null) node.NativeActiveFx.SetActive(true);
-                if (node.NativeModelLight != null) node.NativeModelLight.SetActive(unlocked);
-                if (node.NativeModelLightCenter != null) node.NativeModelLightCenter.SetActive(true);
-                if (node.HoloRoot != null)
+                if (Alive(node.NativeActiveFx)) node.NativeActiveFx.SetActive(true);
+                if (Alive(node.NativeModelLight)) node.NativeModelLight.SetActive(unlocked);
+                if (Alive(node.NativeModelLightCenter)) node.NativeModelLightCenter.SetActive(true);
+                if (Alive(node.HoloRoot))
                 {
                     // Keep hologram visible in both states; compact/calm once unlocked
                     node.HoloRoot.gameObject.SetActive(true);
@@ -1132,19 +1346,19 @@ namespace ClassicSlimes
                 }
             }
 
-            if (node.BeaconBeam != null)
+            if (Alive(node.BeaconBeam))
                 node.BeaconBeam.gameObject.SetActive(!unlocked);
-            if (node.GroundRing != null)
+            if (Alive(node.GroundRing))
                 node.GroundRing.gameObject.SetActive(!unlocked);
 
-            if (node.HoloMat != null)
+            if (Alive(node.HoloMat))
             {
                 node.HoloMat.Col("_UnlitColor", unlocked
                     ? new Color(0.55f, 1.75f, 1.35f, 0.92f)
                     : new Color(0.25f, 1.48f, 1.98f, 0.94f));
             }
 
-            if (node.AccentLight != null)
+            if (Alive(node.AccentLight))
             {
                 node.AccentLight.color = unlocked
                     ? new Color(0.45f, 0.98f, 0.84f, 1f)
@@ -1184,7 +1398,7 @@ namespace ClassicSlimes
             float bestXz = float.MaxValue;
             foreach (var n in _nodes)
             {
-                if (n.Root == null) continue;
+                if (!Alive(n.Root)) continue;
                 float dy = Mathf.Abs(pPos.y - n.WorldPos.y);
                 if (dy > InteractMaxVertical) continue;
                 float dx = pPos.x - n.WorldPos.x;
@@ -1233,6 +1447,8 @@ namespace ClassicSlimes
         static bool HasOpenModalUi()
         {
             if (_wasMapOpen) return true;
+            // Lycoreia keeps Time.timeScale == 1 in co-op while Chat/Menu/Wheel is open
+            if (CoopCompat.IsOverlayOrTypingOpen) return true;
             // Unlocked visible cursor means a mod menu (e.g. Creator Toolkit), pause overlay, or dialog owns input
             try
             {
@@ -1316,6 +1532,17 @@ namespace ClassicSlimes
 
         static bool WasInteractPressedThisFrame()
         {
+            if (CoopCompat.IsOverlayOrTypingOpen) return false;
+            try
+            {
+                var gc = GameContext.Instance;
+                var idir = (gc != null && !gc.WasCollected) ? gc.InputDirector : null;
+                var mainMap = (idir != null && !idir.WasCollected) ? idir._mainGame.Map : null;
+                if (mainMap != null && !mainMap.WasCollected && !mainMap.enabled)
+                    return false;
+            }
+            catch { }
+
             ResolveInteractActions();
             for (int i = 0; i < _interactActions.Count; i++)
             {
@@ -1415,44 +1642,54 @@ namespace ClassicSlimes
 
             bool newlyUnlocked = !node.Unlocked;
             node.Unlocked = true;
-            if (!_unlocksBySave.TryGetValue(_activeSaveKey, out var set))
+            if (!string.IsNullOrEmpty(_activeSaveKey))
             {
-                set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                _unlocksBySave[_activeSaveKey] = set;
+                if (!_unlocksBySave.TryGetValue(_activeSaveKey, out var set))
+                {
+                    set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    _unlocksBySave[_activeSaveKey] = set;
+                }
+                set.Add(node.Id);
+                SaveUnlocksFile();
             }
-            set.Add(node.Id);
-            SaveUnlocksFile();
 
             ApplyNodeVisualState(node);
 
             if (playEffects)
             {
-                TriggerNativeNodeAnimator(node);
-                node.PulseStartTime = Time.time;
-                if (node.PulseRing != null)
+                try
                 {
-                    node.PulseRing.gameObject.SetActive(true);
-                    node.PulseRing.localScale = Vector3.one * 0.7f;
+                    TriggerNativeNodeAnimator(node);
+                    node.PulseStartTime = Time.time;
+                    if (Alive(node.PulseRing))
+                    {
+                        node.PulseRing.gameObject.SetActive(true);
+                        node.PulseRing.localScale = Vector3.one * 0.7f;
+                    }
+
+                    Vector3 fxPos = node.WorldPos + Vector3.up * 2.15f;
+                    Fx.Play("FX Slime Spawn", fxPos, 1.35f);
+                    Fx.Play("FX Stars", fxPos + Vector3.up * 0.35f, 1.30f);
+                    Fx.Play("FX CrystalSpawnLarge", node.WorldPos + Vector3.up * 1.4f, 0.90f);
+                    PlayUnlockChime(fxPos);
+
+                    int cnt = CountUnlocked();
+                    int tot = Math.Max(1, _nodes.Count);
+                    bool ru = ClassicIsland.IsRussian();
+                    string title = cnt >= tot
+                        ? (ru ? "Остров Классики полностью открыт!" : "Classic Island Fully Charted!")
+                        : (ru ? "Узел карты активирован!" : "Map Node Activated!");
+                    string sub = cnt >= tot
+                        ? (ru ? "Все узлы активированы — откройте карту (M)" : "All Map Nodes activated — open Map (M)")
+                        : (ru
+                            ? $"{(node.Sector == "south" ? "Южный сектор" : "Северный сектор")} Острова Классики открыт на карте (M) ({cnt}/{tot})"
+                            : $"{(node.Sector == "south" ? "Southern sector" : "Northern sector")} of Classic Island revealed on Map (M) ({cnt}/{tot})");
+                    ClassicIslandHud.ShowToast(title, sub, new Color(0.28f, 0.95f, 0.88f, 1f), 4.2f);
                 }
-
-                Vector3 fxPos = node.WorldPos + Vector3.up * 2.15f;
-                Fx.Play("FX Slime Spawn", fxPos, 1.35f);
-                Fx.Play("FX Stars", fxPos + Vector3.up * 0.35f, 1.30f);
-                Fx.Play("FX CrystalSpawnLarge", node.WorldPos + Vector3.up * 1.4f, 0.90f);
-                PlayUnlockChime(fxPos);
-
-                int cnt = CountUnlocked();
-                int tot = Math.Max(1, _nodes.Count);
-                bool ru = ClassicIsland.IsRussian();
-                string title = cnt >= tot
-                    ? (ru ? "Остров Классики полностью открыт!" : "Classic Island Fully Charted!")
-                    : (ru ? "Узел карты активирован!" : "Map Node Activated!");
-                string sub = cnt >= tot
-                    ? (ru ? "Все узлы активированы — откройте карту (M)" : "All Map Nodes activated — open Map (M)")
-                    : (ru
-                        ? $"{(node.Sector == "south" ? "Южный сектор" : "Северный сектор")} Острова Классики открыт на карте (M) ({cnt}/{tot})"
-                        : $"{(node.Sector == "south" ? "Southern sector" : "Northern sector")} of Classic Island revealed on Map (M) ({cnt}/{tot})");
-                ClassicIslandHud.ShowToast(title, sub, new Color(0.28f, 0.95f, 0.88f, 1f), 4.2f);
+                catch (Exception e)
+                {
+                    if (Diag.Enabled) Log?.Warning("[island-map] UnlockNode FX: " + e.Message);
+                }
             }
 
             if (newlyUnlocked)
@@ -1493,7 +1730,7 @@ namespace ClassicSlimes
                         }
                     }
                 }
-                if (_nativeUnlockCue != null)
+                if (Alive(_nativeUnlockCue))
                     Snd.Play(_nativeUnlockCue, pos);
             }
             catch { }
@@ -1503,7 +1740,7 @@ namespace ClassicSlimes
         {
             try
             {
-                if (_nativeUnlockCue != null)
+                if (Alive(_nativeUnlockCue))
                 {
                     Snd.Play(_nativeUnlockCue, pos);
                     return;
@@ -1533,10 +1770,10 @@ namespace ClassicSlimes
 
             foreach (var n in _nodes)
             {
-                if (n.Root == null) continue;
+                if (!Alive(n.Root)) continue;
 
                 // Hologram globe hover, spin & scanline scroll
-                if (n.HoloRoot != null)
+                if (Alive(n.HoloRoot))
                 {
                     float pulseAge = t - n.PulseStartTime;
                     bool pulsing = pulseAge >= 0f && pulseAge < PulseDuration;
@@ -1546,14 +1783,14 @@ namespace ClassicSlimes
                     n.HoloRoot.localPosition = n.HoloBaseLocalPos + new Vector3(0f, bob, 0f);
                     n.HoloRoot.Rotate(Vector3.up, spinSpeed * dt, Space.Self);
 
-                    if (n.RingA != null) n.RingA.Rotate(new Vector3(0f, 44f, 18f) * (pulsing ? 3.2f : 1f) * dt, Space.Self);
-                    if (n.RingB != null) n.RingB.Rotate(new Vector3(22f, -58f, 0f) * (pulsing ? 3.2f : 1f) * dt, Space.Self);
+                    if (Alive(n.RingA)) n.RingA.Rotate(new Vector3(0f, 44f, 18f) * (pulsing ? 3.2f : 1f) * dt, Space.Self);
+                    if (Alive(n.RingB)) n.RingB.Rotate(new Vector3(22f, -58f, 0f) * (pulsing ? 3.2f : 1f) * dt, Space.Self);
 
-                    if (n.HoloMat != null && n.HoloMat.HasProperty("_UnlitColorMap"))
+                    if (Alive(n.HoloMat) && n.HoloMat.HasProperty("_UnlitColorMap"))
                         n.HoloMat.SetTextureOffset("_UnlitColorMap", new Vector2(0f, (t * 0.28f) % 1f));
 
                     // Activation shockwave expansion pulse
-                    if (n.PulseRing != null)
+                    if (Alive(n.PulseRing))
                     {
                         if (pulsing)
                         {
@@ -1561,24 +1798,24 @@ namespace ClassicSlimes
                             float ease = 1f - (1f - u) * (1f - u) * (1f - u);
                             float sc = Mathf.Lerp(0.75f, 19.5f, ease);
                             n.PulseRing.localScale = new Vector3(sc, Mathf.Lerp(1.0f, 0.35f, ease), sc);
-                            if (n.PulseMat != null)
+                            if (Alive(n.PulseMat))
                             {
                                 float alpha = Mathf.Clamp01((1f - u) * 1.15f);
                                 n.PulseMat.Col("_UnlitColor", new Color(0.42f * 2.2f, 1.95f * 1.3f, 1.85f * 1.3f, alpha));
                             }
-                            if (n.AccentLight != null)
+                            if (Alive(n.AccentLight))
                                 n.AccentLight.intensity = Mathf.Lerp(4600f, 1250f, ease);
                         }
                         else if (n.PulseRing.gameObject.activeSelf)
                         {
                             n.PulseRing.gameObject.SetActive(false);
-                            if (n.AccentLight != null) n.AccentLight.intensity = n.Unlocked ? 1250f : 1650f;
+                            if (Alive(n.AccentLight)) n.AccentLight.intensity = n.Unlocked ? 1250f : 1650f;
                         }
                     }
                 }
 
                 // Sky beacon breathing pulse while locked
-                if (n.BeaconBeam != null && n.BeaconBeam.gameObject.activeSelf && n.BeaconMat != null)
+                if (Alive(n.BeaconBeam) && n.BeaconBeam.gameObject.activeSelf && Alive(n.BeaconMat))
                 {
                     float br = 0.72f + 0.28f * Mathf.Sin(t * 2.4f);
                     n.BeaconMat.Col("_UnlitColor", new Color(0.24f * br, 1.05f * br, 1.35f * br, 0.34f * br));
@@ -1586,12 +1823,12 @@ namespace ClassicSlimes
                 }
 
                 // Ground holographic locator ring gentle spin & breathing glow while locked
-                if (n.GroundRing != null && n.GroundRing.gameObject.activeSelf)
+                if (Alive(n.GroundRing) && n.GroundRing.gameObject.activeSelf)
                 {
                     float gPulse = 1.0f + 0.045f * Mathf.Sin(t * 2.2f + (n.Sector == "south" ? 0f : 1.8f));
                     n.GroundRing.localScale = new Vector3(gPulse, 1f, gPulse);
                     n.GroundRing.Rotate(Vector3.up, -16f * dt, Space.Self);
-                    if (n.GroundRingMat != null)
+                    if (Alive(n.GroundRingMat))
                     {
                         float gb = 0.76f + 0.24f * Mathf.Sin(t * 2.2f + (n.Sector == "south" ? 0.5f : 2.3f));
                         n.GroundRingMat.Col("_UnlitColor", new Color(0.22f * gb, 1.18f * gb, 1.48f * gb, 0.58f * gb));
@@ -1672,11 +1909,12 @@ namespace ClassicSlimes
             }
 
             // Rescan via Resources.FindObjectsOfTypeAll<MapUI>() (MapUI lives in SR2's UI display hierarchy where Object.FindObjectsOfType misses it!)
-            bool wantScan = forceRefresh || mPressed || now < _forceDiscoverUntil || topPtr != IntPtr.Zero || Time.timeScale <= 0.01f;
+            // Also run a slow 1.0s fallback scan when cache is empty so rebound map keys in co-op (where Time.timeScale stays 1) still discover MapUI.
+            bool wantScan = forceRefresh || mPressed || now < _forceDiscoverUntil || topPtr != IntPtr.Zero || Time.timeScale <= 0.01f || _mapUiCandidates.Count == 0;
             if (!wantScan || (!forceRefresh && now < _nextMapScan))
                 return null;
 
-            _nextMapScan = now + (now < _forceDiscoverUntil ? 0.15f : 0.45f);
+            _nextMapScan = now + (now < _forceDiscoverUntil ? 0.15f : (_mapUiCandidates.Count == 0 ? 1.0f : 0.45f));
             try
             {
                 _mapUiCandidates.Clear();
@@ -1783,7 +2021,7 @@ namespace ClassicSlimes
             EnsurePanBoundsExpanded(map, vm, pagePtr);
 
             // 2. Ensure our cartographic art + Fog-of-War + node/biome icons exist inside Map's containers
-            if (_belowOverlayGo == null || _markerOverlayGo == null || mapPtr != _injectedMapPtr || pagePtr != _injectedPagePtr)
+            if (!Alive(_belowOverlayGo) || !Alive(_markerOverlayGo) || mapPtr != _injectedMapPtr || pagePtr != _injectedPagePtr)
             {
                 if (BuildMapOverlay(ui, map))
                 {
@@ -2096,8 +2334,10 @@ namespace ClassicSlimes
 
         static void DestroyMapOverlay()
         {
-            if (_belowOverlayGo != null) { Object.Destroy(_belowOverlayGo); _belowOverlayGo = null; }
-            if (_markerOverlayGo != null) { Object.Destroy(_markerOverlayGo); _markerOverlayGo = null; }
+            if (Alive(_belowOverlayGo)) Object.Destroy(_belowOverlayGo);
+            _belowOverlayGo = null;
+            if (Alive(_markerOverlayGo)) Object.Destroy(_markerOverlayGo);
+            _markerOverlayGo = null;
             _belowOverlayRt = null;
             _artImage = null;
             _fogSouthGroup = null;
@@ -2119,9 +2359,9 @@ namespace ClassicSlimes
 
         static void SetMapOverlayActive(bool active)
         {
-            if (_belowOverlayGo != null && _belowOverlayGo.activeSelf != active)
+            if (Alive(_belowOverlayGo) && _belowOverlayGo.activeSelf != active)
                 _belowOverlayGo.SetActive(active);
-            if (_markerOverlayGo != null && _markerOverlayGo.activeSelf != active)
+            if (Alive(_markerOverlayGo) && _markerOverlayGo.activeSelf != active)
                 _markerOverlayGo.SetActive(active);
         }
 
@@ -2252,7 +2492,7 @@ namespace ClassicSlimes
             // 5. The 2 Interactive Map Node Beacons (ALWAYS visible above Fog-of-War; compact pill label shown only while LOCKED!)
             foreach (var node in _nodes)
             {
-                Vector3 nw = node.Root != null ? node.WorldPos : (origin + node.LocalPos);
+                Vector3 nw = Alive(node.Root) ? node.WorldPos : (origin + node.LocalPos);
                 Vector3 np = map.GetMapPosition(nw, markerRtParent);
 
                 var ngo = CreateUiGo("Pin_" + node.Id, _markerOverlayGo.transform, out var nrt);
@@ -2406,7 +2646,7 @@ namespace ClassicSlimes
 
         static void RefreshMapOverlayVisibility()
         {
-            if (_belowOverlayGo == null || _markerOverlayGo == null) return;
+            if (!Alive(_belowOverlayGo) || !Alive(_markerOverlayGo)) return;
 
             bool southUnlocked = IsNodeUnlocked("node_south");
             bool northUnlocked = IsNodeUnlocked("node_north");
@@ -2516,7 +2756,7 @@ namespace ClassicSlimes
 
         static void AnimateMapOverlay(MapViewModel vm)
         {
-            if (_belowOverlayGo == null || _markerOverlayGo == null) return;
+            if (!Alive(_belowOverlayGo) || !Alive(_markerOverlayGo)) return;
             float t = Time.unscaledTime;
 
             // Start any queued reveal animations after a brief 0.28s beat so Beatrix sees the thick clouds part live!
@@ -2665,8 +2905,11 @@ namespace ClassicSlimes
                 case "reset":
                 case "lock":
                 {
-                    if (_unlocksBySave.TryGetValue(_activeSaveKey, out var set)) set.Clear();
-                    SaveUnlocksFile();
+                    if (!string.IsNullOrEmpty(_activeSaveKey) && _unlocksBySave.TryGetValue(_activeSaveKey, out var set))
+                    {
+                        set.Clear();
+                        SaveUnlocksFile();
+                    }
                     _pendingAutoOpenMapAt = -1f;
                     _pendingFogRevealQueue.Clear();
                     _pendingFogRevealStart.Clear();
@@ -3681,7 +3924,8 @@ namespace ClassicSlimes
 
         static TMP_FontAsset FindUiFont()
         {
-            if (_uiFont != null) return _uiFont;
+            if (Alive(_uiFont)) return _uiFont;
+            _uiFont = null;
             try
             {
                 TMP_FontAsset fallback = null;

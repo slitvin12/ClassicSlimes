@@ -62,6 +62,7 @@ namespace ClassicSlimes
         {
             _live.Clear();
             _tests.Clear();
+            GordoDiag.ClearSession();
         }
 
         static MelonLogger.Instance Log => ClassicSlimesMod.Log;
@@ -197,7 +198,7 @@ namespace ClassicSlimes
 
         static void Place(Spot sp, Scene scene)
         {
-            if (!Types.TryGetValue(sp.Slime, out var type)) return;
+            if (!Types.TryGetValue(sp.Slime, out var type) || type == null || type.prefab == null) return;
             if (_live.TryGetValue(sp.Id, out var old) && old != null && old.scene == scene) return;
             var go = Spawn(type, sp.Id, sp.Pos, sp.Yaw, scene);
             if (go == null) return;
@@ -206,13 +207,16 @@ namespace ClassicSlimes
             int eaten = -2;
             try
             {
-                var gm = SceneContext.Instance.GameModel;
-                eaten = gm != null && gm.gordos.ContainsKey(sp.Id) ? gm.gordos[sp.Id].GordoEatenCount : eat.GetEatenCount();
+                var sc = SceneContext.Instance;
+                var gm = sc != null ? sc.GameModel : null;
+                eaten = gm != null && gm.gordos != null && gm.gordos.ContainsKey(sp.Id)
+                    ? gm.gordos[sp.Id].GordoEatenCount
+                    : (eat != null ? eat.GetEatenCount() : -2);
                 if (eaten == GordoEat.ALREADY_BURST_FLAG && go.activeInHierarchy) go.SetActive(false);
             }
             catch { }
             var par = go.transform.parent;
-            Log.Msg($"Gordo {sp.Id} placed in {scene.name}{(par != null ? "/" + DiagX.Path(par) : "")} at {sp.Pos} (eaten {eaten}/{eat.TargetCount})");
+            Log.Msg($"Gordo {sp.Id} placed in {scene.name}{(par != null ? "/" + DiagX.Path(par) : "")} at {sp.Pos} (eaten {eaten}/{(eat != null ? eat.TargetCount : 0)})");
         }
 
         /// <summary>
@@ -221,6 +225,7 @@ namespace ClassicSlimes
         /// </summary>
         static GameObject Spawn(IdentifiableType type, string id, Vector3 pos, float yaw, Scene scene)
         {
+            if (type == null || type.prefab == null) return null;
             var parent = CellParent(pos, scene);
             var holder = new GameObject("ClassicSlimesGordoSpawn");
             holder.SetActive(false);
@@ -494,7 +499,8 @@ namespace ClassicSlimes
         public static string At(string slime, Vector3 p, float yaw)
         {
             var key = Key(slime);
-            if (key == null) return "gordoat: no gordo type " + slime;
+            if (key == null || !Types.TryGetValue(key, out var gordoType) || gordoType == null || gordoType.prefab == null)
+                return "gordoat: no gordo type " + slime;
             if (!Physics.Raycast(p + Vector3.up * 6f, Vector3.down, out var hit, 80f, U.GroundMask, QueryTriggerInteraction.Ignore)) return "gordoat: no ground";
             if (float.IsNaN(yaw))
             {
@@ -591,14 +597,51 @@ namespace ClassicSlimes
         public static string ClearTests()
         {
             int n = 0, m = 0;
-            foreach (var g in _tests) if (g != null) { Object.Destroy(g); n++; }
+            var sc = SceneContext.Instance;
+            var model = sc != null ? sc.GameModel : null;
+            var seen = new HashSet<IntPtr>();
+            var toDestroy = new List<GameObject>();
+            foreach (var g in _tests)
+                if (g != null && seen.Add(g.Pointer)) toDestroy.Add(g);
             _tests.Clear();
             try
             {
-                var model = SceneContext.Instance.GameModel;
-                var ids = new List<string>();
-                foreach (var kv in model.gordos) if (kv.Key != null && kv.Key.StartsWith(TestPrefix)) ids.Add(kv.Key);
-                foreach (var id in ids) { model.DestroyGordoModel(id); m++; }
+                foreach (var e in Resources.FindObjectsOfTypeAll<GordoEat>())
+                {
+                    if (!InScene(e) || string.IsNullOrEmpty(e._id) || !e._id.StartsWith(TestPrefix)) continue;
+                    if (seen.Add(e.gameObject.Pointer)) toDestroy.Add(e.gameObject);
+                }
+            }
+            catch { }
+            foreach (var g in toDestroy)
+            {
+                if (g == null) continue;
+                try
+                {
+                    var rad = g.GetComponent<RadSlime>();
+                    if (rad != null) rad.OnGordoBurst();
+                    var eat = g.GetComponent<GordoEat>();
+                    if (eat != null)
+                    {
+                        string gid = eat._id;
+                        if (model != null && !string.IsNullOrEmpty(gid) && model.gordos != null && model.gordos.ContainsKey(gid))
+                            model.UnregisterGordo(gid);
+                        eat._id = "";
+                        eat.GordoModel = null;
+                    }
+                }
+                catch { }
+                Object.Destroy(g);
+                n++;
+            }
+            try
+            {
+                if (model != null && model.gordos != null)
+                {
+                    var ids = new List<string>();
+                    foreach (var kv in model.gordos) if (kv.Key != null && kv.Key.StartsWith(TestPrefix)) ids.Add(kv.Key);
+                    foreach (var id in ids) { model.DestroyGordoModel(id); m++; }
+                }
             }
             catch (Exception x) { Log.Warning("gordoclear: " + x.Message); }
             return $"gordoclear: {n} objects, {m} models";

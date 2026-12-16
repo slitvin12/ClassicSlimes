@@ -1,50 +1,165 @@
 using System;
 using System.Collections;
+using System.Linq.Expressions;
 using System.Reflection;
 using Il2Cpp;
 using Il2CppMonomiPark.SlimeRancher;
 using Il2CppMonomiPark.SlimeRancher.Player.PlayerItems;
+using MelonLoader;
 using UnityEngine;
 
 namespace ClassicSlimes
 {
     /// <summary>
-    /// Reflection-only integration with Lycoreia 2.x (and legacy SR2MP): tracks live co-op role,
-    /// actor simulation ownership, spawn authority, spawn announcements and remote player avatars
-    /// with zero compile-time dependency. Solo play works identically without any co-op mod.
+    /// Reflection-only integration with Lycoreia 2.2.x (and legacy SR2MP): tracks live co-op role,
+    /// Guest join/snapshot readiness, Classic Island authority, zero-boxing actor simulation ownership,
+    /// safe spawn announcements, foreign-actor kills, vacpack capture locks, modal overlays, and
+    /// SceneGroup-aware remote player avatars with zero compile-time dependency.
+    /// Solo play works identically without any co-op mod.
     /// </summary>
     internal static class CoopCompat
     {
+        const float LycoreiaLeaderRange = 118f;
+
         static float _nextProbe, _nextPoll;
-        static bool _bound, _hasLycoreia, _hasSr2mp;
+        static bool _bound, _hasLycoreia, _hasSr2mp, _apiRegistered;
         static bool _isCoop, _isHost, _isGuest;
 
-        static Func<bool> _fnHost, _fnClient;
+        // Role, session & UI state delegates (compiled once in Probe, zero per-call boxing)
+        static Func<bool> _fnHost, _fnClient, _fnClientConnecting, _fnModIsGuest, _fnDirectLaunchJoining;
+        static Func<bool> _fnGuestSnapApplied, _fnApplyingActive, _fnWorldInternal;
+        static Func<bool> _fnOverlayOpen, _fnTypingOpen;
+        static Func<string> _fnSessionKey, _fnLocalId;
+
+        // Actor & spawn delegates
         static Func<Vector3, bool> _fnSpawnLeader;
+        static Func<GameObject, bool, bool> _fnPublishDirect;
         static Action<GameObject> _fnAnnounce;
         static Func<GameObject, object> _fnActorLinkOf;
-        static PropertyInfo _propLocallyOwned, _propLocalVacPred;
-        static FieldInfo _fldAvatarsAll, _fldAvatarRoot, _fldAvatarTransform;
+        static Func<object, bool> _fnLinkLocallyOwned, _fnLinkLocalVacPred;
+        static Func<object, long> _fnLinkId;
+        static Func<object, object> _fnLinkEntry;
+        static Func<object, string> _fnEntryOwner;
+        static Func<object, bool> _fnEntryHeldByOwner;
+        static Func<long, bool> _fnHasCaptureReservation, _fnRequestKill;
+
+        // Remote avatar delegates
+        static Func<IDictionary> _fnAvatarsAll;
+        static Func<int> _fnLocalSceneGroup;
+        static Func<object, bool> _fnAvatarHasState;
+        static Func<object, int> _fnAvatarSceneGroup;
+        static Func<object, GameObject> _fnAvatarRoot;
+        static Func<object, Transform> _fnAvatarTransform;
+        static Func<object, Vector3> _fnAvatarMapPos;
+
+        // ThreadStatic hook depth fields (main-thread only)
         static FieldInfo _fldVacExpelDepth, _fldHostConsumeDepth;
 
+        // Backwards-compatible role properties
         public static bool IsCoop { get { Poll(); return _isCoop; } }
         public static bool IsHost { get { Poll(); return _isHost; } }
         public static bool IsGuest { get { Poll(); return _isGuest; } }
 
+        // Clear semantic aliases & session-state helpers
+        public static bool IsCoopActive { get { Poll(); return _isCoop; } }
+        public static bool IsCoopHost { get { Poll(); return _isHost; } }
+        public static bool IsCoopClient { get { Poll(); return _isGuest; } }
+        public static bool HasCoopMod { get { Poll(); return _hasLycoreia || _hasSr2mp; } }
+
+        /// <summary>True offline or on Host; on a Lycoreia Guest, true only after the initial actor snapshot has been applied.</summary>
+        public static bool IsGuestSnapshotReady
+        {
+            get
+            {
+                Poll();
+                if (!_isGuest) return true;
+                if (_fnGuestSnapApplied == null) return true;
+                try { return _fnGuestSnapApplied(); }
+                catch { return false; }
+            }
+        }
+
+        /// <summary>True while Lycoreia is applying incoming network packets or creating/destroying internal replicas.</summary>
+        public static bool IsApplyingNetworkState
+        {
+            get
+            {
+                Poll();
+                if (!_isCoop) return false;
+                try
+                {
+                    if (_fnApplyingActive != null && _fnApplyingActive()) return true;
+                    if (_fnWorldInternal != null && _fnWorldInternal()) return true;
+                }
+                catch { }
+                return false;
+            }
+        }
+
+        /// <summary>True when Lycoreia chat, menu, wheel, popup, or input gate is currently capturing input.</summary>
+        public static bool IsOverlayOrTypingOpen
+        {
+            get
+            {
+                Poll();
+                if (!_hasLycoreia) return false;
+                try
+                {
+                    if (_fnOverlayOpen != null && _fnOverlayOpen()) return true;
+                    if (_fnTypingOpen != null && _fnTypingOpen()) return true;
+                }
+                catch { }
+                return false;
+            }
+        }
+
+        /// <summary>Stable per-host session key (e.g. "lyc_&lt;hostId&gt;") while in a Lycoreia session, or empty string offline/connecting.</summary>
+        public static string SessionKey
+        {
+            get
+            {
+                Poll();
+                if (!_isCoop || _fnSessionKey == null) return "";
+                try { return _fnSessionKey() ?? ""; }
+                catch { return ""; }
+            }
+        }
+
+        /// <summary>Strict authority rule for Classic Island wild slimes, groves, hygiene &amp; save-clean: offline or Host only.</summary>
+        public static bool IsIslandSpawnAuthority
+        {
+            get
+            {
+                Poll();
+                return !_isCoop || _isHost;
+            }
+        }
+
+        /// <summary>Clears the 0.25s role cache on Main Menu transitions / session teardown so stale role state never leaks.</summary>
+        public static void ClearSession()
+        {
+            _nextPoll = 0f;
+            _isHost = _isGuest = _isCoop = false;
+        }
+
         static void Poll()
         {
             float now = Time.unscaledTime;
-            if (!_bound && now >= _nextProbe)
+            if (!_bound && (now >= _nextProbe || _nextProbe - now > 10f))
             {
                 _nextProbe = now + 5f;
                 try { Probe(); } catch { }
             }
-            if (!_bound || now < _nextPoll) return;
+            if (!_bound) return;
+            if (now < _nextPoll && _nextPoll - now <= 0.5f) return;
             _nextPoll = now + 0.25f;
             try
             {
                 bool h = _fnHost != null && _fnHost();
-                bool c = _fnClient != null && _fnClient();
+                bool c = (_fnClient != null && _fnClient())
+                    || (_fnClientConnecting != null && _fnClientConnecting())
+                    || (_fnModIsGuest != null && _fnModIsGuest())
+                    || (_fnDirectLaunchJoining != null && _fnDirectLaunchJoining());
                 _isHost = h;
                 _isGuest = !h && c;
                 _isCoop = h || c;
@@ -69,12 +184,42 @@ namespace ClassicSlimes
             {
                 _hasLycoreia = true;
                 const BindingFlags S = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
-                const BindingFlags I = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
 
-                _fnHost ??= StaticBoolFlag(lyc.GetType("Lycoreia.Compat.ModFacade+Server"), "IsRunning")
-                    ?? StaticBoolFlag(lyc.GetType("Lycoreia.Mod"), "IsHost");
-                _fnClient ??= StaticBoolFlag(lyc.GetType("Lycoreia.Compat.ModFacade+Client"), "IsConnected")
-                    ?? StaticBoolFlag(lyc.GetType("Lycoreia.Mod"), "IsNetworkActive");
+                var modType = lyc.GetType("Lycoreia.Mod");
+                var apiType = lyc.GetType("Lycoreia.Api.LycoreiaApi");
+                var facadeServer = lyc.GetType("Lycoreia.Compat.ModFacade+Server");
+                var facadeClient = lyc.GetType("Lycoreia.Compat.ModFacade+Client");
+
+                _fnHost ??= StaticBoolFlag(facadeServer, "IsRunning")
+                    ?? StaticBoolFlag(modType, "IsHost");
+                _fnClient ??= StaticBoolFlag(facadeClient, "IsConnected")
+                    ?? StaticBoolFlag(modType, "IsNetworkActive");
+                _fnClientConnecting ??= StaticBoolFlag(facadeClient, "IsConnecting");
+                _fnModIsGuest ??= StaticBoolFlag(modType, "IsGuest");
+                _fnDirectLaunchJoining ??= CompileDirectLaunchJoining(lyc.GetType("Lycoreia.Owned.Components.UI.DirectLaunch"));
+
+                _fnGuestSnapApplied ??= CompileStaticSubBool(modType, "Guest", "Applied");
+                _fnApplyingActive ??= StaticBoolFlag(lyc.GetType("Lycoreia.Net.Applying"), "Active");
+                _fnWorldInternal ??= StaticBoolFlag(lyc.GetType("Lycoreia.Game.GameActorWorld"), "Internal");
+                _fnOverlayOpen ??= StaticBoolFlag(apiType, "OverlayOpen");
+                _fnTypingOpen ??= StaticBoolFlag(apiType, "TypingOpen");
+                _fnSessionKey ??= StaticStringFlag(apiType, "SessionKey");
+                _fnLocalId ??= StaticStringFlag(modType, "LocalId");
+
+                if (!_apiRegistered && apiType != null)
+                {
+                    _apiRegistered = true;
+                    try
+                    {
+                        var reg = apiType.GetMethod("Register", S, null, new[] { typeof(string), typeof(string) }, null);
+                        if (reg != null)
+                        {
+                            string ver = typeof(ClassicSlimesMod).Assembly.GetCustomAttribute<MelonInfoAttribute>()?.Version ?? "1.4.0";
+                            reg.Invoke(null, new object[] { "Classic Slimes", ver });
+                        }
+                    }
+                    catch { }
+                }
 
                 if (_fnSpawnLeader == null)
                 {
@@ -83,9 +228,15 @@ namespace ClassicSlimes
                         _fnSpawnLeader = (Func<Vector3, bool>)Delegate.CreateDelegate(typeof(Func<Vector3, bool>), m);
                 }
 
-                if (_fnAnnounce == null)
+                var instHook = lyc.GetType("Lycoreia.Game.Hooks.InstantiateActorHook");
+                if (_fnPublishDirect == null && instHook != null)
                 {
-                    var m = lyc.GetType("Lycoreia.Game.Hooks.InstantiateActorHook")?.GetMethod("Postfix", S, null, new[] { typeof(GameObject) }, null);
+                    var pubM = instHook.GetMethod("Publish", S, null, new[] { typeof(GameObject), typeof(bool), typeof(string).MakeByRefType() }, null);
+                    _fnPublishDirect = CompilePublishDirect(pubM);
+                }
+                if (_fnAnnounce == null && instHook != null)
+                {
+                    var m = instHook.GetMethod("Postfix", S, null, new[] { typeof(GameObject) }, null);
                     if (m != null && m.ReturnType == typeof(void))
                         _fnAnnounce = (Action<GameObject>)Delegate.CreateDelegate(typeof(Action<GameObject>), m);
                 }
@@ -94,29 +245,49 @@ namespace ClassicSlimes
                 {
                     var linkType = lyc.GetType("Lycoreia.Game.ActorLink");
                     var ofMethod = linkType?.GetMethod("Of", S, null, new[] { typeof(GameObject) }, null);
-                    var ownedProp = linkType?.GetProperty("LocallyOwned", I);
-                    var predProp = linkType?.GetProperty("LocalVacuumPrediction", I);
-                    if (ofMethod != null && ownedProp != null && predProp != null)
+                    var fnOf = CompileStaticObjMethod(ofMethod);
+                    var fnOwned = CompileMemberGetter<bool>(linkType, "LocallyOwned");
+                    var fnPred = CompileMemberGetter<bool>(linkType, "LocalVacuumPrediction");
+                    if (fnOf != null && fnOwned != null && fnPred != null)
                     {
-                        _propLocallyOwned = ownedProp;
-                        _propLocalVacPred = predProp;
-                        _fnActorLinkOf = go => ofMethod.Invoke(null, new object[] { go });
+                        _fnActorLinkOf = fnOf;
+                        _fnLinkLocallyOwned = fnOwned;
+                        _fnLinkLocalVacPred = fnPred;
+                        _fnLinkId = CompileMemberGetter<long>(linkType, "Id");
+                        _fnLinkEntry = CompileMemberGetter<object>(linkType, "Entry");
                     }
                 }
 
-                if (_fldAvatarsAll == null)
+                if (_fnEntryOwner == null)
+                {
+                    var entryType = lyc.GetType("Lycoreia.Actors.ActorEntry");
+                    if (entryType != null)
+                    {
+                        _fnEntryOwner = CompileMemberGetter<string>(entryType, "Owner");
+                        _fnEntryHeldByOwner = CompileMemberGetter<bool>(entryType, "HeldByOwner");
+                    }
+                }
+
+                _fnHasCaptureReservation ??= CompileCaptureReservation(modType);
+                _fnRequestKill ??= CompileRequestKill(modType);
+
+                if (_fnAvatarsAll == null)
                 {
                     var avatarsType = lyc.GetType("Lycoreia.Game.Avatars.RemoteAvatars");
                     var avatarType = lyc.GetType("Lycoreia.Game.Avatars.RemoteAvatar");
                     var allFld = avatarsType?.GetField("All", S);
-                    var rootFld = avatarType?.GetField("Root", I);
-                    var trFld = avatarType?.GetField("transform", I);
-                    if (allFld != null && rootFld != null)
+                    if (allFld != null && avatarType != null)
                     {
-                        _fldAvatarsAll = allFld;
-                        _fldAvatarRoot = rootFld;
-                        _fldAvatarTransform = trFld;
+                        _fnAvatarsAll = CompileStaticFieldGetter<IDictionary>(allFld);
+                        _fnAvatarRoot = CompileMemberGetter<GameObject>(avatarType, "Root");
+                        _fnAvatarTransform = CompileMemberGetter<Transform>(avatarType, "transform");
+                        _fnAvatarHasState = CompileMemberGetter<bool>(avatarType, "HasState");
+                        _fnAvatarSceneGroup = CompileMemberGetter<int>(avatarType, "SceneGroup");
+                        _fnAvatarMapPos = CompileMemberGetter<Vector3>(avatarType, "MapPosition");
                     }
+                    var sgMethod = avatarsType?.GetMethod("LocalSceneGroup", S, null, Type.EmptyTypes, null);
+                    if (sgMethod != null && sgMethod.ReturnType == typeof(int))
+                        _fnLocalSceneGroup = (Func<int>)Delegate.CreateDelegate(typeof(Func<int>), sgMethod);
                 }
 
                 _fldVacExpelDepth ??= lyc.GetType("Lycoreia.Game.Hooks.VacuumExpelHook")?.GetField("Depth", S);
@@ -152,16 +323,39 @@ namespace ClassicSlimes
             }
         }
 
+        // ------------------------------------------------------------------ Expression / Delegate Compilers
+
         static Func<bool> StaticBoolFlag(Type holder, string name)
         {
             if (holder == null) return null;
             const BindingFlags S = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
-            var prop = holder.GetProperty(name, S)?.GetGetMethod(true);
-            if (prop != null && prop.ReturnType == typeof(bool))
-                return (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), prop);
-            var fld = holder.GetField(name, S);
-            if (fld != null && fld.FieldType == typeof(bool))
-                return () => (bool)fld.GetValue(null);
+            try
+            {
+                var prop = holder.GetProperty(name, S)?.GetGetMethod(true);
+                if (prop != null && prop.ReturnType == typeof(bool))
+                    return (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), prop);
+                var fld = holder.GetField(name, S);
+                if (fld != null && fld.FieldType == typeof(bool))
+                    return Expression.Lambda<Func<bool>>(Expression.Field(null, fld)).Compile();
+            }
+            catch { }
+            return null;
+        }
+
+        static Func<string> StaticStringFlag(Type holder, string name)
+        {
+            if (holder == null) return null;
+            const BindingFlags S = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+            try
+            {
+                var prop = holder.GetProperty(name, S)?.GetGetMethod(true);
+                if (prop != null && prop.ReturnType == typeof(string))
+                    return (Func<string>)Delegate.CreateDelegate(typeof(Func<string>), prop);
+                var fld = holder.GetField(name, S);
+                if (fld != null && fld.FieldType == typeof(string))
+                    return Expression.Lambda<Func<string>>(Expression.Field(null, fld)).Compile();
+            }
+            catch { }
             return null;
         }
 
@@ -181,45 +375,298 @@ namespace ClassicSlimes
             };
         }
 
+        static Func<bool> CompileStaticSubBool(Type holder, string staticMember, string subMember)
+        {
+            if (holder == null) return null;
+            const BindingFlags S = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+            const BindingFlags I = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            try
+            {
+                MemberInfo m1 = (MemberInfo)holder.GetProperty(staticMember, S) ?? holder.GetField(staticMember, S);
+                if (m1 == null) return null;
+                Type t1 = m1 is PropertyInfo p1 ? p1.PropertyType : ((FieldInfo)m1).FieldType;
+                MemberInfo m2 = (MemberInfo)t1.GetProperty(subMember, I) ?? t1.GetField(subMember, I);
+                if (m2 == null) return null;
+                Type t2 = m2 is PropertyInfo p2 ? p2.PropertyType : ((FieldInfo)m2).FieldType;
+                if (t2 != typeof(bool)) return null;
+
+                var v1 = Expression.Variable(t1, "o");
+                Expression read1 = m1 is PropertyInfo pi1 ? (Expression)Expression.Property(null, pi1) : Expression.Field(null, (FieldInfo)m1);
+                Expression read2 = m2 is PropertyInfo pi2 ? (Expression)Expression.Property(v1, pi2) : Expression.Field(v1, (FieldInfo)m2);
+                var body = Expression.Block(
+                    new[] { v1 },
+                    Expression.Assign(v1, read1),
+                    Expression.Condition(Expression.NotEqual(v1, Expression.Constant(null, t1)), read2, Expression.Constant(false)));
+                return Expression.Lambda<Func<bool>>(body).Compile();
+            }
+            catch { return null; }
+        }
+
+        static Func<bool> CompileDirectLaunchJoining(Type directLaunchType)
+        {
+            if (directLaunchType == null) return null;
+            const BindingFlags S = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+            try
+            {
+                var pBusy = directLaunchType.GetProperty("IsBusy", S);
+                var fWatch = directLaunchType.GetField("watchConnection", S);
+                if (pBusy == null || fWatch == null || pBusy.PropertyType != typeof(bool) || fWatch.FieldType != typeof(bool))
+                    return null;
+                var body = Expression.AndAlso(Expression.Property(null, pBusy), Expression.Field(null, fWatch));
+                return Expression.Lambda<Func<bool>>(body).Compile();
+            }
+            catch { return null; }
+        }
+
+        static Func<GameObject, object> CompileStaticObjMethod(MethodInfo m)
+        {
+            if (m == null) return null;
+            try
+            {
+                var p = Expression.Parameter(typeof(GameObject), "go");
+                var body = Expression.Convert(Expression.Call(m, p), typeof(object));
+                return Expression.Lambda<Func<GameObject, object>>(body, p).Compile();
+            }
+            catch { return null; }
+        }
+
+        static Func<object, T> CompileMemberGetter<T>(Type ownerType, string memberName)
+        {
+            if (ownerType == null) return null;
+            const BindingFlags I = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            try
+            {
+                MemberInfo mem = (MemberInfo)ownerType.GetProperty(memberName, I) ?? ownerType.GetField(memberName, I);
+                if (mem == null) return null;
+                var p = Expression.Parameter(typeof(object), "inst");
+                var cast = Expression.Convert(p, ownerType);
+                Expression access = mem is PropertyInfo pi ? (Expression)Expression.Property(cast, pi) : Expression.Field(cast, (FieldInfo)mem);
+                if (access.Type != typeof(T)) access = Expression.Convert(access, typeof(T));
+                return Expression.Lambda<Func<object, T>>(access, p).Compile();
+            }
+            catch { return null; }
+        }
+
+        static Func<T> CompileStaticFieldGetter<T>(FieldInfo fld)
+        {
+            if (fld == null) return null;
+            try
+            {
+                Expression access = Expression.Field(null, fld);
+                if (access.Type != typeof(T)) access = Expression.Convert(access, typeof(T));
+                return Expression.Lambda<Func<T>>(access).Compile();
+            }
+            catch { return null; }
+        }
+
+        static Func<GameObject, bool, bool> CompilePublishDirect(MethodInfo m)
+        {
+            if (m == null || m.ReturnType != typeof(bool)) return null;
+            try
+            {
+                var pGo = Expression.Parameter(typeof(GameObject), "go");
+                var pEx = Expression.Parameter(typeof(bool), "exempt");
+                var vReason = Expression.Variable(typeof(string), "reason");
+                var call = Expression.Call(m, pGo, pEx, vReason);
+                var body = Expression.Block(new[] { vReason }, call);
+                return Expression.Lambda<Func<GameObject, bool, bool>>(body, pGo, pEx).Compile();
+            }
+            catch { return null; }
+        }
+
+        static Func<long, bool> CompileCaptureReservation(Type modType)
+        {
+            if (modType == null) return null;
+            const BindingFlags S = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+            const BindingFlags I = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            try
+            {
+                var pActors = modType.GetProperty("Actors", S);
+                if (pActors == null) return null;
+                var fCap = pActors.PropertyType.GetField("Captures", I);
+                if (fCap == null) return null;
+                var mHas = fCap.FieldType.GetMethod("HasReservation", I, null, new[] { typeof(long) }, null);
+                if (mHas == null || mHas.ReturnType != typeof(bool)) return null;
+
+                var pId = Expression.Parameter(typeof(long), "id");
+                var vAct = Expression.Variable(pActors.PropertyType, "a");
+                var vCap = Expression.Variable(fCap.FieldType, "c");
+                var body = Expression.Block(
+                    new[] { vAct, vCap },
+                    Expression.Assign(vAct, Expression.Property(null, pActors)),
+                    Expression.Condition(
+                        Expression.Equal(vAct, Expression.Constant(null, pActors.PropertyType)),
+                        Expression.Constant(false),
+                        Expression.Block(
+                            Expression.Assign(vCap, Expression.Field(vAct, fCap)),
+                            Expression.Condition(
+                                Expression.Equal(vCap, Expression.Constant(null, fCap.FieldType)),
+                                Expression.Constant(false),
+                                Expression.Call(vCap, mHas, pId)))));
+                return Expression.Lambda<Func<long, bool>>(body, pId).Compile();
+            }
+            catch { return null; }
+        }
+
+        static Func<long, bool> CompileRequestKill(Type modType)
+        {
+            if (modType == null) return null;
+            const BindingFlags S = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+            const BindingFlags I = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            try
+            {
+                var pActors = modType.GetProperty("Actors", S);
+                if (pActors == null) return null;
+                var mKill = pActors.PropertyType.GetMethod("RequestKill", I, null, new[] { typeof(long) }, null);
+                if (mKill == null || mKill.ReturnType != typeof(bool)) return null;
+
+                var pId = Expression.Parameter(typeof(long), "id");
+                var vAct = Expression.Variable(pActors.PropertyType, "a");
+                var body = Expression.Block(
+                    new[] { vAct },
+                    Expression.Assign(vAct, Expression.Property(null, pActors)),
+                    Expression.Condition(
+                        Expression.Equal(vAct, Expression.Constant(null, pActors.PropertyType)),
+                        Expression.Constant(false),
+                        Expression.Call(vAct, mKill, pId)));
+                return Expression.Lambda<Func<long, bool>>(body, pId).Compile();
+            }
+            catch { return null; }
+        }
+
+        // ------------------------------------------------------------------ Actor Ownership & Simulation
+
         /// <summary>True when offline, or when this peer simulates the rigidbody (Host/owner, not a kinematic remote replica).</summary>
         public static bool IsLocallySimulated(Rigidbody rb)
         {
             Poll();
             if (!_isCoop) return rb == null || !rb.isKinematic;
-            if (rb != null && _fnActorLinkOf != null && _propLocallyOwned != null)
+            if (rb == null || rb.WasCollected) return false;
+            var go = rb.gameObject;
+            if (go == null || go.WasCollected) return false;
+            if (_fnActorLinkOf != null && _fnLinkLocallyOwned != null)
             {
                 try
                 {
-                    var link = _fnActorLinkOf(rb.gameObject);
-                    if (link != null) return (bool)_propLocallyOwned.GetValue(link);
+                    var link = _fnActorLinkOf(go);
+                    if (link != null) return _fnLinkLocallyOwned(link);
                 }
                 catch { }
             }
-            return rb != null && !rb.isKinematic;
+            if (_isGuest && !IsGuestSnapshotReady) return false;
+            return !rb.isKinematic;
         }
 
-        /// <summary>True when offline, or when this peer is the spawn leader for the given world position.</summary>
+        /// <summary>True when offline, or when this peer owns/simulates the given actor GameObject.</summary>
+        public static bool IsLocallySimulated(GameObject go)
+        {
+            Poll();
+            if (!_isCoop) return true;
+            if (go == null || go.WasCollected) return false;
+            if (_fnActorLinkOf != null && _fnLinkLocallyOwned != null)
+            {
+                try
+                {
+                    var link = _fnActorLinkOf(go);
+                    if (link != null) return _fnLinkLocallyOwned(link);
+                }
+                catch { }
+            }
+            if (_isGuest && !IsGuestSnapshotReady) return false;
+            var rb = go.GetComponent<Rigidbody>();
+            return rb != null ? !rb.isKinematic : _isHost;
+        }
+
+        /// <summary>True when the actor is already registered in Lycoreia's live ActorTable.</summary>
+        public static bool IsNetworkRegistered(GameObject go)
+        {
+            Poll();
+            if (!_isCoop || go == null || go.WasCollected || _fnActorLinkOf == null) return false;
+            try { return _fnActorLinkOf(go) != null; }
+            catch { return false; }
+        }
+
+        /// <summary>True when a remote peer is currently holding this actor in their vacpack or holds a Host capture reservation on it.</summary>
+        public static bool IsHeldByRemotePlayer(GameObject go)
+        {
+            Poll();
+            if (!_isCoop || go == null || go.WasCollected || _fnActorLinkOf == null) return false;
+            try
+            {
+                var link = _fnActorLinkOf(go);
+                if (link == null) return false;
+
+                if (_fnLinkEntry != null && _fnEntryHeldByOwner != null && _fnEntryOwner != null)
+                {
+                    var entry = _fnLinkEntry(link);
+                    if (entry != null && _fnEntryHeldByOwner(entry))
+                    {
+                        string owner = _fnEntryOwner(entry) ?? "";
+                        string me = _fnLocalId != null ? (_fnLocalId() ?? "") : "";
+                        if (!string.IsNullOrEmpty(owner) && !string.Equals(owner, me, StringComparison.Ordinal))
+                            return true;
+                    }
+                }
+
+                if (_isHost && _fnLinkId != null && _fnHasCaptureReservation != null)
+                {
+                    long id = _fnLinkId(link);
+                    if (id != 0L && _fnHasCaptureReservation(id))
+                        return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        // ------------------------------------------------------------------ Spawn Authority & Lifecycle
+
+        /// <summary>
+        /// True when offline, or when this peer has spawn authority for <paramref name="pos"/>.
+        /// Classic Island is strictly Host-only (prevents duplicate spawns &amp; Guest HostSpawnBudget storms).
+        /// Outside Classic Island, Guests never claim authority before snapshot completion or when no player is within Lycoreia's 120 m leader range.
+        /// </summary>
         public static bool IsSpawnAuthority(Vector3 pos)
         {
             Poll();
             if (!_isCoop) return true;
+            if (ClassicIsland.IsInOffshoreZone(pos)) return _isHost;
+            if (_isGuest && !IsGuestSnapshotReady) return false;
             if (_fnSpawnLeader != null)
             {
-                try { return _fnSpawnLeader(pos); } catch { }
+                try
+                {
+                    // Lycoreia SpawnLeader returns true on BOTH peers when zero players are within 120 m;
+                    // fall back to Host-only in that empty-range case so Guest never spawns uncoordinated actors.
+                    if (_isGuest && DistToNearestPlayer(pos) > LycoreiaLeaderRange) return false;
+                    return _fnSpawnLeader(pos);
+                }
+                catch { }
             }
             return _isHost;
         }
 
-        /// <summary>Publishes an actor instantiated via GameModel/InstantiateActorFromModel to the co-op session.</summary>
+        /// <summary>Publishes an actor instantiated via GameModel/InstantiateActorFromModel to the co-op session (idempotent &amp; apply-guarded).</summary>
         public static void AnnounceSpawn(GameObject go)
         {
             Poll();
-            if (!_isCoop || go == null) return;
+            if (!_isCoop || go == null || go.WasCollected) return;
+            if (IsApplyingNetworkState) return;
+            if (_isGuest && !IsGuestSnapshotReady) return;
+            if (IsNetworkRegistered(go)) return;
+
+            if (_hasLycoreia && _fnPublishDirect != null)
+            {
+                try { _fnPublishDirect(go, _isGuest); }
+                catch { }
+                return;
+            }
+
             if (_fnAnnounce == null && _hasSr2mp)
             {
                 try
                 {
-                    foreach (var m in MelonLoader.MelonMod.RegisteredMelons)
+                    foreach (var m in MelonMod.RegisteredMelons)
                     {
                         var asm = m.MelonAssembly?.Assembly;
                         if (asm == null || !string.Equals(asm.GetName().Name, "SR2MP", StringComparison.OrdinalIgnoreCase)) continue;
@@ -249,11 +696,31 @@ namespace ClassicSlimes
             }
         }
 
-        /// <summary>Destroys a scene/shared actor on the Host with Lycoreia HostConsumeDepth when suppressing guest authority doesn't apply.</summary>
+        /// <summary>
+        /// Destroys a scene/shared actor safely across co-op peers:
+        /// Host uses Lycoreia HostConsumeDepth so foreign-owned actors broadcast ActorDestroy to all peers;
+        /// Guest routes foreign-owned actors through Lycoreia ActorSync.RequestKill instead of getting silently suppressed.
+        /// </summary>
         public static void DestroySharedActor(GameObject go, string source, bool okForNonNetwork = false)
         {
-            if (go == null) return;
+            if (go == null || go.WasCollected) return;
             Poll();
+
+            if (_isCoop && _hasLycoreia && _isGuest && _fnActorLinkOf != null && _fnLinkLocallyOwned != null && _fnLinkId != null && _fnRequestKill != null)
+            {
+                try
+                {
+                    var link = _fnActorLinkOf(go);
+                    if (link != null && !_fnLinkLocallyOwned(link))
+                    {
+                        long id = _fnLinkId(link);
+                        if (id != 0L) _fnRequestKill(id);
+                        return;
+                    }
+                }
+                catch { }
+            }
+
             bool incHost = _isCoop && _isHost && _fldHostConsumeDepth != null;
             int prevDepth = 0;
             if (incHost)
@@ -268,50 +735,129 @@ namespace ClassicSlimes
             }
         }
 
-        /// <summary>Destroys the swapped fruit on Phase Lemon trigger, marking its ResourceCycle state ROTTEN first to block duplicate triggers across network frames.</summary>
+        /// <summary>
+        /// Destroys the swapped fruit on Phase Lemon trigger.
+        /// Calls DestroySharedActor BEFORE marking ResourceCycle ROTTEN so Lycoreia's DestroyActorHook
+        /// does not short-circuit into local-only rotten cleanup and skip broadcasting HostConsume/RequestKill!
+        /// </summary>
         public static void DestroyPhaseFruit(GameObject go)
         {
-            if (go == null) return;
+            if (go == null || go.WasCollected) return;
+            if (IsHeldByRemotePlayer(go)) return;
+            DestroySharedActor(go, "ClassicSlimes.LemonPhasor", false);
             try
             {
-                var rc = go.GetComponent<ResourceCycle>();
-                if (rc != null && rc._model != null) rc._model.state = ResourceCycle.State.ROTTEN;
+                if (go != null && !go.WasCollected)
+                {
+                    var rc = go.GetComponent<ResourceCycle>();
+                    if (rc != null && rc._model != null) rc._model.state = ResourceCycle.State.ROTTEN;
+                }
             }
             catch { }
-            DestroySharedActor(go, "ClassicSlimes.LemonPhasor", false);
         }
 
-        /// <summary>True when held by the local player's vacpack (prevents remote ReplicaMotion.SetHeld from triggering Glitch debug rewards/despawn).</summary>
+        /// <summary>True when held by the local player's vacpack (works on Host, predicted Guest, and ownership-transferred Guest; rejects remote-held actors).</summary>
         public static bool IsHeldByLocalVac(Vacuumable vac)
         {
-            if (vac == null || !vac.IsHeld()) return false;
+            if (vac == null || vac.WasCollected || !vac.IsHeld()) return false;
             Poll();
             if (!_isCoop) return true;
 
             try
             {
+                var go = vac.gameObject;
+                if (go == null || go.WasCollected) return false;
+                if (IsHeldByRemotePlayer(go)) return false;
+
                 var vi = SceneContext.Instance?.PlayerState?.VacuumItem;
-                if (vi == null) return false;
-                if (vi._held != null) return vi._held.Pointer == vac.gameObject.Pointer;
-                if (vac.Size == VacuumableSize.LARGE) return false;
-                if (_fnActorLinkOf != null && _propLocalVacPred != null)
+                if (vi == null)
                 {
-                    var link = _fnActorLinkOf(vac.gameObject);
-                    if (link != null) return (bool)_propLocalVacPred.GetValue(link);
+                    var pl = U.Player;
+                    if (pl != null && !pl.WasCollected)
+                        vi = pl.GetComponent<PlayerItemController>()?._vacuumItem;
+                }
+                if (vi == null) return false;
+
+                if (vi._held != null && !vi._held.WasCollected)
+                    return vi._held.Pointer == go.Pointer;
+                if (vac.Size == VacuumableSize.LARGE) return false;
+
+                if (_fnActorLinkOf != null && _fnLinkLocalVacPred != null && _fnLinkLocallyOwned != null)
+                {
+                    var link = _fnActorLinkOf(go);
+                    if (link != null)
+                    {
+                        if (_fnLinkLocalVacPred(link)) return true;
+                        if (!_fnLinkLocallyOwned(link)) return false;
+                    }
                 }
                 return vi._vacPressed && vi._vacMode == VacuumItem.VacMode.VAC && U.DistToPlayer(vac.transform.position) < Mathf.Max(8f, vi.MaxVacDist + 2f);
             }
             catch { return false; }
         }
 
-        /// <summary>Nearest active player (local player or remote co-op avatar) to <paramref name="pos"/>.</summary>
+        // ------------------------------------------------------------------ Remote Players & Island Proximity
+
+        static int GetLocalSceneGroup()
+        {
+            if (_fnLocalSceneGroup == null) return -1;
+            try { return _fnLocalSceneGroup(); }
+            catch { return -1; }
+        }
+
+        static bool TryGetRemoteAvatarPosition(object av, int localScene, out GameObject root, out Vector3 pos)
+        {
+            root = null;
+            pos = Vector3.zero;
+            if (av == null) return false;
+            try
+            {
+                if (_fnAvatarHasState != null && !_fnAvatarHasState(av)) return false;
+                if (_fnAvatarSceneGroup != null && localScene >= 0)
+                {
+                    int avScene = _fnAvatarSceneGroup(av);
+                    if (avScene >= 0 && avScene != localScene) return false;
+                }
+
+                var r = _fnAvatarRoot != null ? _fnAvatarRoot(av) : null;
+                if (r != null && !r.WasCollected && r.activeInHierarchy)
+                {
+                    var tr = (_fnAvatarTransform != null ? _fnAvatarTransform(av) : null) ?? r.transform;
+                    if (tr != null && !tr.WasCollected)
+                    {
+                        var p = tr.position;
+                        if (float.IsFinite(p.x) && float.IsFinite(p.y) && float.IsFinite(p.z))
+                        {
+                            root = r;
+                            pos = p;
+                            return true;
+                        }
+                    }
+                }
+
+                if (_fnAvatarMapPos != null)
+                {
+                    var mp = _fnAvatarMapPos(av);
+                    if (float.IsFinite(mp.x) && float.IsFinite(mp.y) && float.IsFinite(mp.z))
+                    {
+                        root = (r != null && !r.WasCollected) ? r : null;
+                        pos = mp;
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        /// <summary>Nearest active player (local player or same-SceneGroup remote co-op avatar) to <paramref name="pos"/>.</summary>
         public static GameObject NearestPlayer(Vector3 pos, out Vector3 playerPos, out float dist)
         {
             var local = U.Player;
-            GameObject best = local;
-            if (local != null)
+            GameObject best = (local != null && !local.WasCollected) ? local : null;
+            if (best != null)
             {
-                playerPos = local.transform.position;
+                playerPos = best.transform.position;
                 dist = Vector3.Distance(pos, playerPos);
             }
             else
@@ -321,26 +867,23 @@ namespace ClassicSlimes
             }
 
             Poll();
-            if (!_isCoop || _fldAvatarsAll == null) return best;
+            if (!_isCoop || _fnAvatarsAll == null) return best;
 
             try
             {
-                if (_fldAvatarsAll.GetValue(null) is IDictionary dict && dict.Count > 0)
+                var dict = _fnAvatarsAll();
+                if (dict != null && dict.Count > 0)
                 {
+                    int localScene = GetLocalSceneGroup();
                     foreach (var av in dict.Values)
                     {
-                        if (av == null) continue;
-                        var root = _fldAvatarRoot.GetValue(av) as GameObject;
-                        if (root == null || !root.activeInHierarchy) continue;
-                        var tr = (_fldAvatarTransform?.GetValue(av) as Transform) ?? root.transform;
-                        if (tr == null) continue;
-                        var rp = tr.position;
+                        if (!TryGetRemoteAvatarPosition(av, localScene, out var root, out var rp)) continue;
                         float d = Vector3.Distance(pos, rp);
                         if (d < dist)
                         {
                             dist = d;
                             playerPos = rp;
-                            best = root;
+                            if (root != null) best = root;
                         }
                     }
                 }
@@ -350,10 +893,61 @@ namespace ClassicSlimes
             return best;
         }
 
+        public static Vector3 NearestPlayerPos(Vector3 pos)
+        {
+            NearestPlayer(pos, out var playerPos, out _);
+            return playerPos;
+        }
+
         public static float DistToNearestPlayer(Vector3 pos)
         {
             NearestPlayer(pos, out _, out float dist);
             return dist;
         }
+
+        /// <summary>True when at least one remote co-op player in the current SceneGroup is within <paramref name="radius"/> of <paramref name="center"/>.</summary>
+        public static bool IsRemotePlayerNear(Vector3 center, float radius)
+        {
+            Poll();
+            if (!_isCoop || _fnAvatarsAll == null || radius <= 0f) return false;
+            float r2 = radius * radius;
+            try
+            {
+                var dict = _fnAvatarsAll();
+                if (dict == null || dict.Count == 0) return false;
+                int localScene = GetLocalSceneGroup();
+                foreach (var av in dict.Values)
+                {
+                    if (!TryGetRemoteAvatarPosition(av, localScene, out _, out var rp)) continue;
+                    if ((rp - center).sqrMagnitude <= r2) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        /// <summary>True when a remote co-op player in the current SceneGroup (ConservatoryFields) is currently on Classic Island.</summary>
+        public static bool IsRemotePlayerNearIsland()
+        {
+            Poll();
+            if (!_isCoop || !ClassicIsland.Built || _fnAvatarsAll == null) return false;
+            try
+            {
+                var dict = _fnAvatarsAll();
+                if (dict == null || dict.Count == 0) return false;
+                int localScene = GetLocalSceneGroup();
+                foreach (var av in dict.Values)
+                {
+                    if (!TryGetRemoteAvatarPosition(av, localScene, out _, out var rp)) continue;
+                    if (ClassicIsland.IsOnIsland(rp)) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        /// <summary>True when either the local player OR any same-SceneGroup remote co-op player is on Classic Island.</summary>
+        public static bool IsAnyPlayerOnIsland() =>
+            ClassicIsland.IsPlayerOnIsland() || IsRemotePlayerNearIsland();
     }
 }

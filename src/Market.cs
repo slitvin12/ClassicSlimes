@@ -5,6 +5,8 @@ using System.Text;
 using CottonLibrary;
 using HarmonyLib;
 using Il2Cpp;
+using Il2CppMonomiPark.SlimeRancher.DataModel;
+using Il2CppMonomiPark.SlimeRancher.Economy;
 using Il2CppMonomiPark.SlimeRancher.UI;
 using UnityEngine;
 using Object = UnityEngine.Object;
@@ -17,10 +19,72 @@ namespace ClassicSlimes
     {
         internal static string LastGrow = "not run";
 
+        sealed class ArcSample
+        {
+            public float[] X;
+            public float[] Z;
+            public Quaternion[] Rot;
+            public float BoardW;
+            public float Scale;
+            public bool NeedsApply;
+        }
+        static readonly Dictionary<IntPtr, ArcSample> Arcs = new();
+
+        static void SampleArc(ArcSample arc, float x, out float z, out Quaternion rot)
+        {
+            int n = arc?.X != null ? arc.X.Length : 0;
+            if (n <= 0) { z = 0f; rot = Quaternion.identity; return; }
+            if (n == 1) { z = arc.Z[0]; rot = arc.Rot[0]; return; }
+            int k = 0;
+            while (k < n - 2 && x > arc.X[k + 1]) k++;
+            float dx = arc.X[k + 1] - arc.X[k];
+            float t = Math.Abs(dx) > 1e-4f ? (x - arc.X[k]) / dx : 0f;
+            rot = Quaternion.SlerpUnclamped(arc.Rot[k], arc.Rot[k + 1], t);
+            if (n == 2)
+            {
+                z = Mathf.LerpUnclamped(arc.Z[0], arc.Z[1], t);
+                return;
+            }
+            int i0 = k == 0 ? 0 : (k >= n - 2 ? n - 3 : (t < 0.5f ? k - 1 : k));
+            int i1 = i0 + 1, i2 = i0 + 2;
+            float x0 = arc.X[i0], x1 = arc.X[i1], x2 = arc.X[i2];
+            float l0 = (x - x1) * (x - x2) / ((x0 - x1) * (x0 - x2));
+            float l1 = (x - x0) * (x - x2) / ((x1 - x0) * (x1 - x2));
+            float l2 = (x - x0) * (x - x1) / ((x2 - x0) * (x2 - x1));
+            z = arc.Z[i0] * l0 + arc.Z[i1] * l1 + arc.Z[i2] * l2;
+        }
+
+        internal static void ApplyArcAfterLayout(MarketUI ui)
+        {
+            if (ui == null || ui.pricesPanels == null || !Arcs.TryGetValue(ui.Pointer, out var arc) || !arc.NeedsApply) return;
+            Arcs.Remove(ui.Pointer);
+            try
+            {
+                var grt = ui.pricesPanelGroup != null ? ui.pricesPanelGroup.GetComponent<RectTransform>() : null;
+                if (grt != null) UnityEngine.UI.LayoutRebuilder.ForceRebuildLayoutImmediate(grt);
+                float grtW = grt != null && grt.rect.width > 100f ? grt.rect.width : arc.BoardW;
+                foreach (var e in ui.pricesPanels)
+                {
+                    var rtP = e?.panel != null ? e.panel.GetComponent<RectTransform>() : null;
+                    if (rtP == null) continue;
+                    // Map panel center X from PricesPanelsGroup space into MainPanel [0..BoardW] space.
+                    float xInBoard = arc.BoardW * 0.5f + (rtP.anchoredPosition.x - grtW * 0.5f) * arc.Scale;
+                    SampleArc(arc, xInBoard, out float z, out var rot);
+                    var ap3 = rtP.anchoredPosition3D;
+                    ap3.z = z;
+                    rtP.anchoredPosition3D = ap3;
+                    rtP.localRotation = rot;
+                }
+            }
+            catch (Exception e) { MelonLoader.MelonLogger.Warning("[ClassicSlimes] market arc postfix: " + e.Message); }
+        }
+
         /// <summary>Runs before MarketUI.Start (and before CottonForge's trim): the board is a horizontal row of
-        /// PricesPanel columns (one-column grids of 82 px cells); vanilla uses 9 of the 10 columns, two of them with 2 cells
-        /// only. Adds the unused columns, then fills short columns up to the tallest, then (if needed) adds rows while
-        /// they fit the board height.</summary>
+        /// PricesPanel columns (one-column grids of square cells inside a ~276 px tall visible glass aperture); vanilla
+        /// uses 9 of the 10 columns, with the center two columns capped at 2 cells so the 3D deposit chute never blocks
+        /// them. Expands horizontally (enabling PricesPanel10, and cloning 1–2 extra columns for 29–34 plorts with
+        /// slightly smaller square cells and tighter HorizontalLayoutGroup spacing) while keeping EVERY column at max
+        /// 3 rows (never overflowing the bottom bezel!) and capping every column over the center 3D chute to 2 rows.</summary>
         internal static void Grow(MarketUI ui)
         {
             if (ui == null || ui._config == null || ui._config._plorts == null || ui.pricesPanels == null) return;
@@ -38,7 +102,7 @@ namespace ClassicSlimes
             int need = unique.Count;
             var list = new List<MarketUI.PricesPanelEntry>();
             var used = new HashSet<IntPtr>();
-            int slots = 0, tallest = 0;
+            int slots = 0, tallest = 0, cutoutRowCap = 0;
             foreach (var e in ui.pricesPanels)
             {
                 if (e == null || e.panel == null) continue;
@@ -46,54 +110,242 @@ namespace ClassicSlimes
             }
             int before = slots;
             if (need <= slots) { LastGrow = $"need {need} <= {slots} slots"; return; }
+
+            // Detect whether this board has a physical 3D chute cutout (vanilla techMarket caps PricesPanel5/6 at 2 < 3).
+            foreach (var e in list)
+                if (e.entryCount > 0 && e.entryCount < tallest)
+                    cutoutRowCap = cutoutRowCap == 0 ? e.entryCount : Math.Min(cutoutRowCap, e.entryCount);
+            bool hasCutout = cutoutRowCap > 0;
+            if (tallest <= 0) tallest = 3;
+
+            // Enable any unused sibling columns already present on the prefab (vanilla has PricesPanel10 unused).
             int added = 0;
+            GameObject templatePanel = null;
             if (ui.pricesPanelGroup != null)
             {
                 var g = ui.pricesPanelGroup.transform;
                 for (int i = 0; i < g.childCount; i++)
                 {
                     var c = g.GetChild(i).gameObject;
-                    if (used.Contains(c.Pointer) || c.GetComponent<UnityEngine.UI.GridLayoutGroup>() == null) continue;
+                    if (c.GetComponent<UnityEngine.UI.GridLayoutGroup>() == null) continue;
+                    if (c.transform.childCount == 0) templatePanel = c;
+                    if (used.Contains(c.Pointer)) continue;
                     var e = new MarketUI.PricesPanelEntry { panel = c, entryCount = 0 };
                     if (!c.activeSelf) c.SetActive(true);
                     list.Add(e); used.Add(c.Pointer); added++;
                 }
             }
-            if (tallest <= 0) tallest = 3;
-            int maxRows = tallest;
+            if (templatePanel == null && list.Count > 0) templatePanel = list[list.Count - 1].panel;
+
+            float boardW = 1075f;
+            float baseCellW = 82f, baseSpY = 10f, baseHSp = 25f;
             try
             {
                 var rt = ui.GetComponent<RectTransform>();
-                var gl = list.Count > 0 ? list[0].panel.GetComponent<UnityEngine.UI.GridLayoutGroup>() : null;
-                if (rt != null && gl != null)
+                if (rt != null && rt.rect.width > 100f) boardW = rt.rect.width;
+                var gl0 = list.Count > 0 ? list[0].panel.GetComponent<UnityEngine.UI.GridLayoutGroup>() : null;
+                if (gl0 != null) { baseCellW = gl0.cellSize.x; baseSpY = gl0.spacing.y; }
+                var hlg0 = ui.pricesPanelGroup != null ? ui.pricesPanelGroup.GetComponent<UnityEngine.UI.HorizontalLayoutGroup>() : null;
+                if (hlg0 != null) baseHSp = hlg0.spacing;
+            }
+            catch { }
+
+            // Snapshot the vanilla panels' 3D curved-screen arc (X center -> local Z depth & Y rotation) BEFORE
+            // changing HorizontalLayoutGroup spacing or cloning extra columns. HorizontalLayoutGroup only updates X/Y,
+            // so shifted/cloned columns must be re-placed along this concave arc to stay flush with the 3D glass.
+            list.Sort((a, b) => a.panel.transform.GetSiblingIndex().CompareTo(b.panel.transform.GetSiblingIndex()));
+            int origArcN = list.Count;
+            var origX = new float[origArcN];
+            var origZ = new float[origArcN];
+            var origRot = new Quaternion[origArcN];
+            float origTotalW = origArcN * baseCellW + Math.Max(0, origArcN - 1) * baseHSp;
+            float origLeftX = (boardW - origTotalW) * 0.5f;
+            float firstRealX = origArcN > 0 ? (list[0].panel.GetComponent<RectTransform>()?.anchoredPosition.x ?? 0f) : 0f;
+            float lastRealX = origArcN > 1 ? (list[origArcN - 1].panel.GetComponent<RectTransform>()?.anchoredPosition.x ?? 0f) : 0f;
+            bool useRealX = origArcN >= 2 && Math.Abs(lastRealX - firstRealX) > 100f;
+            for (int k = 0; k < origArcN; k++)
+            {
+                var rtP = list[k].panel.GetComponent<RectTransform>();
+                origX[k] = useRealX && rtP != null
+                    ? rtP.anchoredPosition.x
+                    : origLeftX + baseCellW * 0.5f + k * (baseCellW + baseHSp);
+                origZ[k] = rtP != null ? rtP.anchoredPosition3D.z : 0f;
+                origRot[k] = rtP != null ? rtP.localRotation : Quaternion.identity;
+            }
+            var arc = new ArcSample { X = origX, Z = origZ, Rot = origRot, BoardW = boardW, Scale = 1f, NeedsApply = false };
+
+            // Compute column count, horizontal spacing & uniform scale (keeping native 82x82 cellSize so PriceEntry's
+            // fixed-offset CoinIcon/ChangeIcon/Amount never squish 3-digit prices like "438"!) while keeping EVERY
+            // column <= 3 rows inside the vanilla 276 px screen aperture and locking chute-overlapping cols to 2 rows:
+            //   10 cols: 82x82, hSp=25, scale=1.00 -> 1045 px (cols 4,5 over chute -> 28 slots)
+            //   11 cols: 82x82, hSp=14, scale=1.00 -> 1042 px (cols 4,5,6 over chute [438..636] -> 30 slots!)
+            //   12 cols: 82x82, hSp=14, scale=0.92 -> 1047 px (cols 4..7 or 5..6 over chute -> 32..34 slots)
+            int MaxColsCapacity(int nCols, out float hSp, out float groupScale, out int[] colMax)
+            {
+                hSp = baseHSp;
+                groupScale = 1f;
+                if (nCols == 11)
                 {
-                    float h = rt.rect.height, cell = gl.cellSize.y + gl.spacing.y, pad = gl.padding.top + gl.padding.bottom - gl.spacing.y;
-                    maxRows = Math.Max(tallest, (int)Math.Floor((h - pad) / cell));
+                    hSp = 14f;
+                    groupScale = 1f;
+                }
+                else if (nCols >= 12)
+                {
+                    hSp = 14f;
+                    float rawW = nCols * baseCellW + (nCols - 1) * hSp;
+                    groupScale = Mathf.Clamp((boardW - 24f) / rawW, 0.72f, 1f);
+                }
+
+                colMax = new int[nCols];
+                float effCellW = baseCellW * groupScale;
+                float effHSp = hSp * groupScale;
+                float totalW = nCols * effCellW + (nCols - 1) * effHSp;
+                float leftX = (boardW - totalW) * 0.5f;
+                float centerX = boardW * 0.5f;
+                // Physical 3D deposit chute sits at [438..636] in 1075 px canvas space (centerX ± 99 px).
+                float chuteHalf = (nCols == 12 && need > 32) ? 92f : 102f;
+                int cap = 0;
+                for (int i = 0; i < nCols; i++)
+                {
+                    float x0 = leftX + i * (effCellW + effHSp);
+                    float x1 = x0 + effCellW;
+                    bool overChute = hasCutout && x1 > centerX - chuteHalf && x0 < centerX + chuteHalf;
+                    colMax[i] = overChute ? cutoutRowCap : tallest;
+                    cap += colMax[i];
+                }
+                return cap;
+            }
+
+            int targetCols = list.Count;
+            float useHSp = baseHSp, useScale = 1f;
+            int[] colCaps;
+            int totalCap = MaxColsCapacity(targetCols, out useHSp, out useScale, out colCaps);
+            while (totalCap < need && targetCols < 12 && ui.pricesPanelGroup != null && templatePanel != null)
+            {
+                targetCols++;
+                totalCap = MaxColsCapacity(targetCols, out useHSp, out useScale, out colCaps);
+            }
+
+            // Clone extra empty PricesPanel columns if needed (e.g. PricesPanel11 for 29-30 plorts).
+            int cloned = 0;
+            while (list.Count < targetCols && ui.pricesPanelGroup != null && templatePanel != null)
+            {
+                var clone = Object.Instantiate(templatePanel, ui.pricesPanelGroup.transform, false);
+                clone.name = "PricesPanel" + (list.Count + 1);
+                // Strip any pre-existing children just in case template wasn't empty.
+                for (int k = clone.transform.childCount - 1; k >= 0; k--)
+                    Object.DestroyImmediate(clone.transform.GetChild(k).gameObject);
+                clone.SetActive(true);
+                list.Add(new MarketUI.PricesPanelEntry { panel = clone, entryCount = 0 });
+                cloned++;
+            }
+
+            // Sort list left-to-right by sibling index so colCaps[i] matches exact screen X order.
+            list.Sort((a, b) => a.panel.transform.GetSiblingIndex().CompareTo(b.panel.transform.GetSiblingIndex()));
+            totalCap = MaxColsCapacity(list.Count, out useHSp, out useScale, out colCaps);
+
+            // Allocate slots strictly within colCaps (keeping center chute columns locked at 2 and all others <= 3):
+            // Fill rows 1..cutoutRowCap across all columns first, then fill row 3 on unobstructed side columns left-to-right.
+            for (int i = 0; i < list.Count; i++) list[i].entryCount = 0;
+            slots = 0;
+            int baseFill = hasCutout ? cutoutRowCap : tallest;
+            for (int r = 1; r <= baseFill && slots < need; r++)
+            {
+                for (int i = 0; i < list.Count && slots < need; i++)
+                {
+                    if (list[i].entryCount < colCaps[i]) { list[i].entryCount++; slots++; }
+                }
+            }
+            for (int r = baseFill + 1; r <= tallest && slots < need; r++)
+            {
+                for (int i = 0; i < list.Count && slots < need; i++)
+                {
+                    if (list[i].entryCount < colCaps[i]) { list[i].entryCount++; slots++; }
+                }
+            }
+            // Overflow fallback only for huge modpacks (> 34 plorts): add 4th row strictly on non-chute outer columns.
+            while (slots < need && list.Count > 0)
+            {
+                int bestIdx = -1;
+                float bestDist = -1f, mid = (list.Count - 1) * 0.5f;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (hasCutout && colCaps[i] <= cutoutRowCap) continue;
+                    float d = Mathf.Abs(i - mid);
+                    if (bestIdx < 0 || list[i].entryCount < list[bestIdx].entryCount
+                        || (list[i].entryCount == list[bestIdx].entryCount && d > bestDist + 0.01f))
+                    {
+                        bestIdx = i;
+                        bestDist = d;
+                    }
+                }
+                if (bestIdx < 0) break;
+                list[bestIdx].entryCount++;
+                slots++;
+            }
+
+            int maxUsedRows = 0;
+            foreach (var e in list) if (e.entryCount > maxUsedRows) maxUsedRows = e.entryCount;
+
+            // Keep native 82x82 cellSize intact; adjust HorizontalLayoutGroup spacing (and uniform group scale only
+            // when >= 12 cols or >= 4 rows in huge modpacks) so 3-digit prices stay crisp and within the 3D aperture.
+            try
+            {
+                if (maxUsedRows > tallest)
+                {
+                    float maxAperture = tallest * baseCellW + (tallest - 1) * baseSpY; // 266 px
+                    float rowScale = maxAperture / (maxUsedRows * baseCellW + (maxUsedRows - 1) * baseSpY);
+                    useScale = Mathf.Min(useScale, Mathf.Clamp(rowScale, 0.70f, 1f));
+                }
+
+                var hlg = ui.pricesPanelGroup != null ? ui.pricesPanelGroup.GetComponent<UnityEngine.UI.HorizontalLayoutGroup>() : null;
+                if (hlg != null) hlg.spacing = useHSp;
+
+                if (ui.pricesPanelGroup != null && useScale < 0.999f)
+                {
+                    var grt = ui.pricesPanelGroup.GetComponent<RectTransform>();
+                    if (grt != null)
+                    {
+                        // Pin top-center so uniform scaling keeps row 1 at the top edge; keep localScale.z = 1 so Z maps 1:1.
+                        grt.anchorMin = new Vector2(0.5f, 1f);
+                        grt.anchorMax = new Vector2(0.5f, 1f);
+                        grt.pivot = new Vector2(0.5f, 1f);
+                        grt.anchoredPosition = Vector2.zero;
+                        grt.sizeDelta = new Vector2(boardW / useScale, 400.85f / useScale);
+                        grt.localScale = new Vector3(useScale, useScale, 1f);
+                    }
+                }
+
+                // Re-project every column's Z depth & Y rotation onto the 3D curved glass arc at its new X position
+                // (and save the arc so MarketUI.Start Postfix re-applies it using final post-layout anchoredPosition.x).
+                if (origArcN >= 2 && (list.Count != origArcN || Math.Abs(useHSp - baseHSp) > 0.01f || useScale < 0.999f))
+                {
+                    arc.Scale = useScale;
+                    arc.NeedsApply = true;
+                    Arcs[ui.Pointer] = arc;
+                    float effCellW = baseCellW * useScale;
+                    float effHSp = useHSp * useScale;
+                    float newTotalW = list.Count * effCellW + Math.Max(0, list.Count - 1) * effHSp;
+                    float newLeftX = (boardW - newTotalW) * 0.5f;
+                    for (int j = 0; j < list.Count; j++)
+                    {
+                        var rtP = list[j].panel.GetComponent<RectTransform>();
+                        if (rtP == null) continue;
+                        float newX = newLeftX + effCellW * 0.5f + j * (effCellW + effHSp);
+                        SampleArc(arc, newX, out float z, out var rot);
+                        var ap3 = rtP.anchoredPosition3D;
+                        ap3.z = z;
+                        rtP.anchoredPosition3D = ap3;
+                        rtP.localRotation = rot;
+                    }
                 }
             }
             catch { }
-            // fill: first up to the tallest column (new columns first, they are empty), then one more row at a time
-            for (int rows = tallest; rows <= maxRows && slots < need; rows++)
-            {
-                bool progress = true;
-                while (slots < need && progress)
-                {
-                    progress = false;
-                    MarketUI.PricesPanelEntry best = null;
-                    foreach (var e in list) if (e.entryCount < rows && (best == null || e.entryCount < best.entryCount)) best = e;
-                    if (best != null) { best.entryCount++; slots++; progress = true; }
-                }
-            }
-            while (slots < need && list.Count > 0)
-            {
-                MarketUI.PricesPanelEntry best = list[0];
-                foreach (var e in list) if (e.entryCount < best.entryCount) best = e;
-                best.entryCount++;
-                slots++;
-            }
-            if (added > 0 || slots != before)
-                ui.pricesPanels = Gc.Array(list);
-            LastGrow = $"need {need}, slots {before} -> {slots} (+{added} columns, max {maxRows} rows)";
+
+            ui.pricesPanels = Gc.Array(list);
+            var colCounts = new List<string>(list.Count);
+            foreach (var e in list) colCounts.Add(e.entryCount.ToString());
+            LastGrow = $"need {need}, slots {before} -> {slots} (+{added} unused, +{cloned} cloned, cell={baseCellW:0}x{baseCellW:0}, hSp={useHSp:0}, scl={useScale:0.00}, rows={maxUsedRows}, cols=[{string.Join(",", colCounts)}])";
             MelonLoader.MelonLogger.Msg("[ClassicSlimes] Market board: " + LastGrow);
         }
 
@@ -105,6 +357,62 @@ namespace ClassicSlimes
             {
                 if (Cfg.MarketBoard == null || !Cfg.MarketBoard.Value) return;
                 try { Grow(__instance); } catch (Exception e) { MelonLoader.MelonLogger.Warning("[ClassicSlimes] market board: " + e.Message); }
+            }
+
+            [HarmonyPostfix]
+            static void Postfix(MarketUI __instance)
+            {
+                if (Cfg.MarketBoard == null || !Cfg.MarketBoard.Value) return;
+                try { ApplyArcAfterLayout(__instance); } catch (Exception e) { MelonLoader.MelonLogger.Warning("[ClassicSlimes] market board arc: " + e.Message); }
+            }
+        }
+
+        /// <summary>
+        /// Ensures classic plorts always use the rebalanced BaseValue/FullSaturation and recalibrates legacy saved
+        /// prices from pre-1.4.0 saves (which used 2x-3x higher SR1 values and 6-9 saturation) on load so players
+        /// immediately see balanced SR2 prices without waiting for a midnight cycle.
+        /// </summary>
+        internal static void SyncRebalancedPrices(PlortEconomyDirector econ, WorldModel worldModel, int day)
+        {
+            if (econ == null || econ._currValueMap == null) return;
+            int recalibrated = 0;
+            foreach (var s in SlimeFactory.Specs)
+            {
+                if (s?.Plort == null || !econ._currValueMap.ContainsKey(s.Plort)) continue;
+                var entry = econ._currValueMap[s.Plort];
+                if (entry == null) continue;
+                entry.BaseValue = s.PlortValue;
+                entry.FullSaturation = s.PlortSaturation;
+
+                if (worldModel == null) continue;
+                if (worldModel.marketSaturation != null && !worldModel.marketSaturation.ContainsKey(s.Plort))
+                    worldModel.marketSaturation[s.Plort] = s.PlortSaturation * 0.5f;
+
+                float target = econ.GetTargetValue(worldModel, s.Plort, s.PlortValue, s.PlortSaturation, day);
+                if (target > 0f && (entry.CurrValue > target * 1.65f || entry.PrevValue > target * 1.85f))
+                {
+                    float prevTarget = econ.GetTargetValue(worldModel, s.Plort, s.PlortValue, s.PlortSaturation, Math.Max(0, day - 1));
+                    entry.CurrValue = target;
+                    entry.PrevValue = prevTarget;
+                    if (worldModel.currentDayPlortValues != null) worldModel.currentDayPlortValues[s.Plort] = target;
+                    if (worldModel.previousDayPlortValues != null) worldModel.previousDayPlortValues[s.Plort] = prevTarget;
+                    recalibrated++;
+                }
+            }
+            if (recalibrated > 0)
+            {
+                MelonLoader.MelonLogger.Msg($"[ClassicSlimes] Market: recalibrated legacy saved prices for {recalibrated} classic plort(s)");
+                try { econ.DidUpdateDelegate?.Invoke(); } catch { }
+            }
+        }
+
+        [HarmonyPatch(typeof(PlortEconomyDirector), nameof(PlortEconomyDirector.ResetPrices))]
+        static class RebalanceSavePatch
+        {
+            static void Postfix(PlortEconomyDirector __instance, WorldModel worldModel, int day)
+            {
+                try { SyncRebalancedPrices(__instance, worldModel, day); }
+                catch (Exception e) { MelonLoader.MelonLogger.Warning("[ClassicSlimes] market rebalance sync: " + e.Message); }
             }
         }
 
@@ -119,7 +427,17 @@ namespace ClassicSlimes
                 try { ok = econ != null && econ.TryGetMarketValues(s.Plort, out cur, out delta); } catch (Exception e) { ex = " ex:" + e.Message; }
                 bool sell = false;
                 try { sell = Library.IsSellable(s.Plort); } catch { }
-                sb.Append($" | {s.Plort.name} sellable={sell} price={(ok ? cur.ToString() : "none")} d={delta}{ex}");
+                string cfgStr = "";
+                try
+                {
+                    if (econ?._currValueMap != null && econ._currValueMap.ContainsKey(s.Plort))
+                    {
+                        var ce = econ._currValueMap[s.Plort];
+                        if (ce != null) cfgStr = $" (base={ce.BaseValue:0.#},sat={ce.FullSaturation:0.#})";
+                    }
+                }
+                catch { }
+                sb.Append($" | {s.Plort.name} sellable={sell} price={(ok ? cur.ToString() : "none")} d={delta}{cfgStr}{ex}");
             }
             foreach (var ui in Resources.FindObjectsOfTypeAll<MarketUI>())
             {
@@ -226,7 +544,7 @@ namespace ClassicSlimes
                 if (cs != null) n += $"(fitH={cs.verticalFit} fitW={cs.horizontalFit})";
                 comps.Add(n);
             }
-            string r = rt != null ? $" pos={rt.anchoredPosition} size={rt.rect.size} amin={rt.anchorMin} amax={rt.anchorMax} piv={rt.pivot} scl={rt.localScale}" : $" lpos={t.localPosition}";
+            string r = rt != null ? $" pos={rt.anchoredPosition} lz={rt.localPosition.z:0.0} ry={rt.localEulerAngles.y:0.0} size={rt.rect.size} amin={rt.anchorMin} amax={rt.anchorMax} piv={rt.pivot} scl={rt.localScale}" : $" lpos={t.localPosition}";
             sb.AppendLine($"{new string(' ', depth * 2)}{t.name} act={t.gameObject.activeSelf}{r} [{string.Join(", ", comps)}]");
             int n2 = t.childCount;
             if (depth >= max) { if (n2 > 0) sb.AppendLine($"{new string(' ', depth * 2 + 2)}... {n2} children"); return; }

@@ -32,6 +32,11 @@ namespace ClassicSlimes
             return "gordowatch: polling " + Gordos.Spots.Count + " spots every " + Step + " s";
         }
 
+        internal static void ClearSession()
+        {
+            _on = false;
+        }
+
         static string V(Vector3 p) => $"({p.x:F1},{p.y:F1},{p.z:F1})";
 
         /// <summary>gordoeat [r]: eat state of the nearest classic gordo + the actors within r m of its EatTrigger.</summary>
@@ -233,14 +238,15 @@ namespace ClassicSlimes
 
         static IEnumerator Loop()
         {
-            var tracked = new Dictionary<int, Tracked>();
+            var tracked = new Dictionary<IntPtr, Tracked>();
             var state = new Dictionary<string, string>();
             var last = new Dictionary<string, string>();
             float t0 = Time.unscaledTime, nextSum = 0f;
-            while (true)
+            while (_on)
             {
                 float t = 0f;
-                while (t < Step) { t += Time.unscaledDeltaTime; yield return null; }
+                while (t < Step && _on) { t += Time.unscaledDeltaTime; yield return null; }
+                if (!_on) yield break;
                 float now = Time.unscaledTime - t0;
                 try
                 {
@@ -259,13 +265,13 @@ namespace ClassicSlimes
                         Log.Msg($"[gordowatch] t={now:F2} gordo {id}: {st}");
                     }
                     var all = Object.FindObjectsOfType<Identifiable>();
-                    var seen = new HashSet<int>();
+                    var seen = new HashSet<IntPtr>();
                     foreach (var a in all)
                     {
                         if (a == null || a.identType == null) continue;
                         var n = a.identType.name;
                         var go = a.gameObject;
-                        int k = go.GetInstanceID();
+                        IntPtr k = go.Pointer;
                         var p = go.transform.position;
                         if (tracked.TryGetValue(k, out var tr))
                         {

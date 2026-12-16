@@ -14,7 +14,23 @@ namespace ClassicSlimes
         public static bool TryGetFlow(Vector3 worldPos, float maxDist, out Vector3 centerPoint, out Vector3 tangent, out float trackWidth)
         {
             trackWidth = Mathf.Max(4f, ClassicIsland.QuicksilverTrackWidth);
-            return ClassicIsland.TryGetNearestTrackFlow(worldPos, out centerPoint, out tangent, maxDist);
+            if (!QuicksilverGlideHelpers.IsFinite(worldPos)
+                || !ClassicIsland.TryGetNearestTrackFlow(worldPos, out centerPoint, out tangent, maxDist)
+                || !QuicksilverGlideHelpers.IsFinite(centerPoint)
+                || !QuicksilverGlideHelpers.IsFinite(tangent))
+            {
+                centerPoint = worldPos;
+                tangent = Vector3.forward;
+                return false;
+            }
+            tangent.y = 0f;
+            if (tangent.sqrMagnitude < 1e-4f)
+            {
+                tangent = Vector3.forward;
+                return false;
+            }
+            tangent.Normalize();
+            return true;
         }
     }
 
@@ -72,7 +88,14 @@ namespace ClassicSlimes
 
         public void Tick(float dt, bool active, float yawRateDegPerSec, float horizSpeed, float forwardAccel)
         {
-            if (dt <= 0f) return;
+            if (!float.IsFinite(dt) || dt <= 0f) return;
+            dt = Mathf.Min(dt, 0.1f);
+            if (!float.IsFinite(yawRateDegPerSec)) yawRateDegPerSec = 0f;
+            if (!float.IsFinite(horizSpeed)) horizSpeed = 0f;
+            if (!float.IsFinite(forwardAccel)) forwardAccel = 0f;
+            if (!float.IsFinite(RollDeg)) RollDeg = 0f;
+            if (!float.IsFinite(PitchDeg)) PitchDeg = 0f;
+            if (_ready && _vis == null) { _ready = false; _applied = false; _tried = false; }
             if (!_ready) TryBind();
 
             float targetRoll = 0f;
@@ -408,9 +431,24 @@ namespace ClassicSlimes
             }
         }
 
+        public void Dispose()
+        {
+            ClearImmediate();
+            if (_ionWake != null)
+            {
+                try { _ionWake.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear); } catch { }
+            }
+            _owner = null;
+        }
+
         /// <summary>Zero-allocation teleport / vertical-spike / rescue-snap guard (&gt; 2.5 m/frame) callable from both FixedUpdate and LateUpdate.</summary>
         public bool CheckTeleportGuard(Vector3 worldPos)
         {
+            if (!QuicksilverGlideHelpers.IsFinite(worldPos))
+            {
+                ClearImmediate();
+                return true;
+            }
             if (!_hasLastPos)
             {
                 _lastWorldPos = worldPos;
@@ -430,7 +468,7 @@ namespace ClassicSlimes
 
         public void EmitBurst(Vector3 center, Vector3 forward, float scale, int count, bool charged, bool radiant)
         {
-            if (_ionWake == null || count <= 0) return;
+            if (_ionWake == null || count <= 0 || !QuicksilverGlideHelpers.IsFinite(center) || !QuicksilverGlideHelpers.IsFinite(forward) || !float.IsFinite(scale)) return;
             try
             {
                 Color32 cA = radiant
@@ -456,7 +494,14 @@ namespace ClassicSlimes
         public void Tick(float dt, Vector3 worldPos, Vector3 forward, float speed, float bankDeg, float scale,
             bool heldOrSeated, bool kinematic, bool charged, bool surging, bool radiant)
         {
-            if (_owner == null) return;
+            if (_owner == null || !float.IsFinite(dt) || dt <= 0f) return;
+            if (!QuicksilverGlideHelpers.IsFinite(worldPos) || !QuicksilverGlideHelpers.IsFinite(forward)
+                || !float.IsFinite(speed) || !float.IsFinite(bankDeg) || !float.IsFinite(scale))
+            {
+                ClearImmediate();
+                return;
+            }
+            scale = Mathf.Max(0.3f, scale);
 
             // 1. Strict teleport / warp / rescue / vacpack guard -> zero sky-streaks!
             if (heldOrSeated || kinematic)
@@ -479,7 +524,7 @@ namespace ClassicSlimes
             }
 
             // 2. Smoothly scaled trail duration & deceleration fade-out envelope (zero abrupt stub cutoff!)
-            float safeDt = Mathf.Max(0.001f, dt);
+            float safeDt = Mathf.Clamp(dt, 0.001f, 0.1f);
             float speed01 = Mathf.InverseLerp(1.6f, 15.0f, speed);
             float targetMainTime = (charged || surging)
                 ? Mathf.Lerp(0.42f, 0.84f, Mathf.Max(speed01, surging ? 0.85f : 0.40f))
@@ -661,6 +706,23 @@ namespace ClassicSlimes
         static PhysicsMaterial _glideMat;
         static int _waterMask = -1;
 
+        public static bool IsFinite(Vector3 v) => float.IsFinite(v.x) && float.IsFinite(v.y) && float.IsFinite(v.z);
+
+        public static Quaternion SafeLookRotation(Vector3 forward, Vector3 up, Quaternion fallback)
+        {
+            if (!IsFinite(up) || up.sqrMagnitude < 1e-6f) up = Vector3.up;
+            else up.Normalize();
+            if (!IsFinite(forward) || forward.sqrMagnitude < 1e-6f)
+                forward = Vector3.ProjectOnPlane(Vector3.forward, up);
+            else
+                forward = Vector3.ProjectOnPlane(forward, up);
+            if (forward.sqrMagnitude < 1e-6f)
+                forward = Vector3.ProjectOnPlane(Mathf.Abs(up.z) < 0.9f ? Vector3.forward : Vector3.right, up);
+            if (forward.sqrMagnitude < 1e-6f) return fallback;
+            var q = Quaternion.LookRotation(forward.normalized, up);
+            return float.IsFinite(q.x) && float.IsFinite(q.y) && float.IsFinite(q.z) && float.IsFinite(q.w) ? q : fallback;
+        }
+
         public static int WaterMask
         {
             get
@@ -724,6 +786,12 @@ namespace ClassicSlimes
         {
             hitInfo = default;
             clearFraction = 1f;
+            if (!IsFinite(pos) || !IsFinite(dirXZ) || !float.IsFinite(baseY) || !float.IsFinite(scale) || !float.IsFinite(lookDist) || lookDist <= 1e-3f)
+                return ProbeResult.Wall;
+            dirXZ.y = 0f;
+            if (dirXZ.sqrMagnitude < 1e-6f) return ProbeResult.Wall;
+            dirXZ.Normalize();
+            scale = Mathf.Max(0.3f, scale);
             float stepLen = 0.5f * lookDist;
             float curY = baseY;
             var prevXZ = new Vector3(pos.x, 0f, pos.z);

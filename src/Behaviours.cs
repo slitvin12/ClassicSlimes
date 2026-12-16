@@ -106,11 +106,139 @@ namespace ClassicSlimes
             catch { }
         }
 
+        internal static bool TryUnlockPediaOnVacHold(GameObject go, Vacuumable vac, bool isRadiantAppearance, bool requireHeld = true)
+        {
+            if (go == null) return false;
+            if (requireHeld)
+            {
+                if (vac == null || !vac.IsHeld() || vac.Size == VacuumableSize.NORMAL || !CoopCompat.IsHeldByLocalVac(vac)) return false;
+            }
+            var sc = SceneContext.Instance;
+            var pd = sc != null ? sc.PediaDirector : null;
+            if (sc == null || pd == null) return false;
+
+            try
+            {
+                var ident = go.GetComponent<Identifiable>();
+                IdentifiableType identType = ident != null ? ident.identType : null;
+                SlimeDefinition def = identType != null ? identType.TryCast<SlimeDefinition>() : null;
+                if (def == null)
+                {
+                    var eat = go.GetComponent<SlimeEat>();
+                    if (eat != null) def = eat.SlimeDefinition;
+                }
+                if (identType == null && def != null) identType = def;
+                if (identType == null) return true;
+
+                // Base Slimepedia unlock for nozzle-held pure slimes (e.g. Glitch, Quicksilver)
+                if (def == null || !def.IsLargo)
+                {
+                    try { if (!pd.IsUnlocked(identType)) pd.Unlock(identType, true); } catch { }
+                    try
+                    {
+                        var baseEntry = pd.GetEntry(identType);
+                        if (baseEntry != null && !pd.IsUnlocked(baseEntry)) pd.Unlock(baseEntry, true);
+                    }
+                    catch { }
+                }
+
+                // Radiant Slimepedia & collection unlock for nozzle-held pure & largo Radiants
+                var sr = go.GetComponent<SlimeRadiant>();
+                SlimeAppearance app = null;
+                if (!isRadiantAppearance)
+                {
+                    var appComp = go.GetComponent<SlimeAppearanceApplicator>();
+                    app = appComp != null ? appComp.Appearance : null;
+                    if (app != null && RadiantLooks.IsRadiantAppearance(app)) isRadiantAppearance = true;
+                }
+                bool isRad = isRadiantAppearance || (sr != null && sr.IsRadiant);
+                if (!isRad) return true;
+
+                SlimeDefinition radiantBase = sr != null && sr.IsRadiant ? sr.RadiantBaseType : null;
+                if (radiantBase == null && def != null)
+                {
+                    if (!def.IsLargo) radiantBase = def;
+                    else
+                    {
+                        if (app == null)
+                        {
+                            var appComp = go.GetComponent<SlimeAppearanceApplicator>();
+                            app = appComp != null ? appComp.Appearance : null;
+                        }
+                        string appName = app != null ? (app.name ?? "") : "";
+                        var bases = def.BaseSlimes;
+                        if (bases != null)
+                        {
+                            for (int i = 0; i < bases.Length; i++)
+                            {
+                                var bs = bases[i];
+                                if (bs != null && !string.IsNullOrEmpty(bs.name) && appName.Contains(bs.name + "Radiant", StringComparison.Ordinal))
+                                {
+                                    radiantBase = bs;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (radiantBase == null) return true;
+
+                if (sr != null && !sr.IsRadiant)
+                {
+                    try { sr.SetRadiant(radiantBase); } catch { }
+                }
+
+                var rsd = sc.RadiantSlimeDirector;
+                if (rsd != null)
+                {
+                    if (ident != null && sr != null && sr.IsRadiant && !sr.IsCollected)
+                    {
+                        try { rsd.CollectAndRegister(ident); } catch { }
+                    }
+                    if (sr == null || !sr.IsCollected)
+                    {
+                        double nowWorld = 0.0;
+                        try { if (sc.TimeDirector != null) nowWorld = sc.TimeDirector.WorldTime(); } catch { }
+                        try { rsd.RegisterNewRadiantAsCollected(radiantBase, nowWorld); } catch { }
+                        if (sr != null) try { sr.IsCollected = true; } catch { }
+                    }
+                    try { rsd.UnlockRadiantPediaEntry(radiantBase); } catch { }
+                }
+
+                try
+                {
+                    var pl = U.Player;
+                    var vacItem = pl != null ? pl.GetComponentInChildren<Il2CppMonomiPark.SlimeRancher.Player.PlayerItems.VacuumItem>(true) : null;
+                    if (vacItem != null && vacItem.RadiantSlimePediaEntry != null && !pd.IsUnlocked(vacItem.RadiantSlimePediaEntry))
+                        pd.Unlock(vacItem.RadiantSlimePediaEntry, true);
+                }
+                catch { }
+                try
+                {
+                    if (PediaArt.RadiantBySlime.TryGetValue(radiantBase.Pointer, out var radEntry) && radEntry != null)
+                    {
+                        RadiantLooks.EnsureRadiantPediaCategory();
+                        if (!pd.IsUnlocked(radEntry)) pd.Unlock(radEntry, true);
+                    }
+                }
+                catch { }
+            }
+            catch (Exception e)
+            {
+                if (Diag.Enabled) ClassicSlimesMod.Log.Warning("TryUnlockPediaOnVacHold: " + e.Message);
+            }
+            return true;
+        }
+
         internal static void ClearSession()
         {
+            CoopCompat.ClearSession();
             RadSlime.ClearSession();
+            RadHud.ClearSession();
             QuantumSlime.ClearSession();
             MosaicSlime.ClearSession();
+            ElasticGlassRig.ClearSession();
+            SlimeFacets.ClearSession();
             QuicksilverSlime.ClearSession();
             GlitchSlime.ClearSession();
         }
@@ -150,16 +278,39 @@ namespace ClassicSlimes
 
         void OnDisable()
         {
+            if (_radSpeaker == this) _radSpeaker = null;
             Snd.SetPlaying(_loop, false);
             Gfx.SetEmitting(_motes, false);
             if (_aura != null) _aura.SetActive(false);
             if (_core != null) _core.SetActive(false);
+            _absorber = null;
+            _absorberPlayerPtr = IntPtr.Zero;
         }
 
         void OnDestroy()
         {
             All.Remove(this);
             if (_radSpeaker == this) _radSpeaker = null;
+            Snd.SetPlaying(_loop, false);
+            Gfx.SetEmitting(_motes, false);
+        }
+
+        public void OnWater()
+        {
+            _expandedUntil = 0f;
+            _nextExpand = Mathf.Max(_nextExpand, Time.time + 2f);
+        }
+
+        public void OnGordoBurst()
+        {
+            _gordoBursted = true;
+            _factor = 0f;
+            _expandedUntil = 0f;
+            if (_radSpeaker == this) _radSpeaker = null;
+            if (_aura != null) _aura.SetActive(false);
+            if (_core != null) _core.SetActive(false);
+            Gfx.SetEmitting(_motes, false);
+            Snd.SetPlaying(_loop, false);
         }
 
         static int _radSpeakerFrame = -1;
@@ -178,9 +329,10 @@ namespace ClassicSlimes
                     for (int i = All.Count - 1; i >= 0; i--)
                     {
                         var r = All[i];
-                        if (r == null || !r.isActiveAndEnabled || r._factor <= 0.02f || (r._vac != null && r._vac.IsHeld())) continue;
-                        var ge = r.GetComponent<GordoEat>();
-                        if (ge != null && ge.GetEatenCount() == GordoEat.ALREADY_BURST_FLAG) continue;
+                        if (r == null) { All.RemoveAt(i); continue; }
+                        if (!r.isActiveAndEnabled || r._factor <= 0.02f || (r._vac != null && r._vac.IsHeld())) continue;
+                        var ge = r._gordo;
+                        if (ge != null && (ge.HasPopped() || ge.GetEatenCount() == GordoEat.ALREADY_BURST_FLAG)) continue;
                         float maxRange = r._isGordo ? 36f : (r._isLargo ? 28f : 24f);
                         float d2 = (r.transform.position - pp).sqrMagnitude;
                         if (d2 < maxRange * maxRange && d2 < best) { best = d2; _radSpeaker = r; }
@@ -248,7 +400,7 @@ namespace ClassicSlimes
             }
         }
 
-        const float ExpandFactor = 1.5f, ExpandingTime = 3f, ExpandedTime = 10f, CalmingTime = 0.2f;
+        const float ExpandFactor = 1.5f, ExpandingTime = 3f, ExpandedTime = 10f, CalmingTime = 0.2f, RecoveryTime = 1.2f;
 
         GameObject _aura, _core;
         ParticleSystem _motes;
@@ -258,7 +410,7 @@ namespace ClassicSlimes
         Vacuumable _vac;
         CalmedByWaterSpray _calm;
         PlayerRadAbsorber _absorber;
-        bool _isLargo, _isGordo, _radiantDome;
+        bool _isLargo, _isGordo, _radiantDome, _vacUnlocked;
         float _factor = 1f, _nextExpand, _expandedUntil, _fallbackTick, _phase;
 
         bool WantsRadiantDome()
@@ -327,7 +479,9 @@ namespace ClassicSlimes
             _app = GetComponent<SlimeAppearanceApplicator>();
             _vac = GetComponent<Vacuumable>();
             _calm = GetComponent<CalmedByWaterSpray>();
-            _isGordo = GetComponent<GordoEat>() != null || GetComponent<GordoIdentifiable>() != null;
+            _gordo = GetComponent<GordoEat>();
+            _gordoChecked = true;
+            _isGordo = _gordo != null || GetComponent<GordoIdentifiable>() != null;
             try
             {
                 var eat = GetComponent<SlimeEat>();
@@ -340,6 +494,8 @@ namespace ClassicSlimes
             All.Add(this);
             _loop = Snd.Loop(gameObject, Snd.RadAura);
             _nextExpand = Time.time + Delay();
+            if (_gordo != null && (_gordo.HasPopped() || _gordo.GetEatenCount() == GordoEat.ALREADY_BURST_FLAG))
+                OnGordoBurst();
         }
 
         static int _rippleFrame = -1;
@@ -369,32 +525,51 @@ namespace ClassicSlimes
             : null;
 
         GordoEat _gordo;
-        bool _gordoChecked;
+        bool _gordoChecked, _gordoBursted;
 
         void Update()
         {
             float dt = Time.deltaTime;
+            if (!float.IsFinite(dt) || dt < 0f) dt = 0f;
+            else if (dt > 0.25f) dt = 0.25f;
             if (!_gordoChecked) { _gordoChecked = true; _gordo = GetComponent<GordoEat>(); }
             if (!_isGordo)
             {
                 bool wantRad = WantsRadiantDome();
                 if (wantRad != _radiantDome) { _radiantDome = wantRad; BuildAuraVisuals(); }
             }
-            bool burstedGordo = _gordo != null && _gordo.GetEatenCount() == GordoEat.ALREADY_BURST_FLAG;
-            bool calmed = burstedGordo || (_calm != null && _calm.IsCalmed());
+            bool burstedGordo = _gordo != null && (_gordo.HasPopped() || _gordo.GetEatenCount() == GordoEat.ALREADY_BURST_FLAG);
+            if (burstedGordo)
+            {
+                if (!_gordoBursted) { _gordoBursted = true; OnGordoBurst(); }
+                return;
+            }
+            _gordoBursted = false;
+            bool calmed = _calm != null && _calm.IsCalmed();
             bool held = _vac != null && _vac.IsHeld();
-            if (calmed) _nextExpand += dt;
+            if (!_isGordo && _isLargo)
+            {
+                if (held) { if (!_vacUnlocked) _vacUnlocked = Behaviours.TryUnlockPediaOnVacHold(gameObject, _vac, _radiantDome); }
+                else _vacUnlocked = false;
+            }
+            if (calmed)
+            {
+                _expandedUntil = 0f;
+                _nextExpand += dt;
+            }
             else if (!NoExpand && Time.time >= _nextExpand && Time.time >= _expandedUntil)
             {
                 _expandedUntil = Time.time + ExpandingTime + ExpandedTime;
                 _nextExpand = _expandedUntil + Delay();
                 if (_motes != null && !held) { try { _motes.Emit(14); } catch { } }   // puff of radiation as it swells
             }
-            float target = burstedGordo ? 0f : calmed ? 0f : (Time.time < _expandedUntil ? ExpandFactor : 1f);
-            float rate = (target < 1f || _factor < 1f) ? 1f / CalmingTime : (ExpandFactor - 1f) / ExpandingTime;
-            _factor = burstedGordo ? 0f : Mathf.MoveTowards(_factor, target, rate * dt);
+            float target = calmed ? 0f : (Time.time < _expandedUntil ? ExpandFactor : 1f);
+            float rate = target < _factor
+                ? (target < 1f ? 1f / CalmingTime : (ExpandFactor - 1f) / ExpandingTime)
+                : (_factor < 1f ? 1f / RecoveryTime : (ExpandFactor - 1f) / ExpandingTime);
+            _factor = Mathf.MoveTowards(_factor, target, rate * dt);
 
-            bool show = !burstedGordo && !held && _factor > 0.02f;
+            bool show = !held && _factor > 0.02f;
             float baseScale = BaseAuraScale;
             // slow "breathing" of the aura (per slime phase), on top of the SR1 expansion
             float pulse = 1f + 0.035f * Mathf.Sin((Time.time + _phase) * 2.4f);
@@ -428,13 +603,16 @@ namespace ClassicSlimes
             Gfx.SetEmitting(_motes, show);
             Snd.SetPlaying(_loop, show && IsAudioLeader(this));
 
-            if (dt <= 0f || !show || !Cfg.RadAuraDamagesPlayer.Value) return;
+            if (dt <= 0f || !show || !Cfg.RadAuraDamagesPlayer.Value || RadHud.IsSuppressed) return;
+            float worldScale = Mathf.Abs(transform.lossyScale.x);
+            if (!float.IsFinite(worldScale) || worldScale < 0.05f) return;
             // BaseAuraScale is the DIAMETER of the (unit-diameter) aura sphere: irradiate only inside what is drawn
-            float radius = 0.5f * baseScale * _factor * transform.lossyScale.x;
-            var center = transform.position + Vector3.up * (0.5f * transform.lossyScale.y);
+            float radius = 0.5f * baseScale * _factor * worldScale;
+            var center = transform.position + Vector3.up * (0.5f * Mathf.Abs(transform.lossyScale.y));
             if (U.DistToPlayer(center) > radius + 0.35f) return;
             var p = U.Player;
-            if (p != null && p.Pointer != _absorberPlayerPtr)
+            if (p == null) { _absorber = null; _absorberPlayerPtr = IntPtr.Zero; return; }
+            if (p.Pointer != _absorberPlayerPtr)
             {
                 _absorberPlayerPtr = p.Pointer;
                 _absorber = p.GetComponent<PlayerRadAbsorber>();
@@ -478,7 +656,7 @@ namespace ClassicSlimes
         [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp] public JellyRig Jelly => _jelly;
         public string JellyInfo() => _jelly.Ok ? _jelly.Info() : $"jelly off (tried {_jellyTried})";
 
-        bool _everBound;
+        bool _everBound, _vacUnlocked;
 
         void OnEnable() { _born = Time.time; }
 
@@ -531,12 +709,15 @@ namespace ClassicSlimes
             try { UpdatePhase(); } catch (Exception e) { if (!_phaseErr) { _phaseErr = true; ClassicSlimesMod.Log.Warning("Quantum phase: " + e.Message); } }
             try { UpdateWalls(); } catch (Exception e) { if (!_wallErr) { _wallErr = true; ClassicSlimesMod.Log.Warning("Quantum walls: " + e.Message); } }
             _ghosts.RemoveAll(g => g == null);
+            bool vacHeld = _vac != null && _vac.IsHeld() && _vac.Size != VacuumableSize.NORMAL;
+            if (vacHeld) { if (!_vacUnlocked) _vacUnlocked = Behaviours.TryUnlockPediaOnVacHold(gameObject, _vac, false); }
+            else _vacUnlocked = false;
             if (!Cfg.QuantumTeleports.Value) { if (_ghosts.Count > 0) ClearGhosts(false); return; }
-            bool held = _vac != null && _vac.IsHeld();
+            bool held = _vac != null && (_vac.IsHeld() || _vac.IsCaptive());
             bool calmed = _calm != null && _calm.IsCalmed();
             if (held || calmed)
             {
-                if (calmed && _ghosts.Count > 0) ClearGhosts(true);
+                if (_ghosts.Count > 0) ClearGhosts(calmed);
                 _nextTeleport = Mathf.Max(_nextTeleport, Time.time + 3f);
                 return;
             }
@@ -588,6 +769,7 @@ namespace ClassicSlimes
             Walls.Clear();
             WallSet.Clear();
             _wallsAt = -999f;
+            QuantumGhost.ClearAll();
         }
 
         Material HoloInstance()
@@ -701,9 +883,19 @@ namespace ClassicSlimes
             {
                 if (s.R == null) continue;
                 var mats = s.R.sharedMaterials;
+                if (mats == null) continue;
                 foreach (var i in s.Idx)
-                    if (i < mats.Length && (off || mats[i] == _holoMat))
-                        mats[i] = off ? _holoMat : s.Orig[i];
+                {
+                    if (i >= mats.Length) continue;
+                    if (off)
+                    {
+                        if (_holoMat != null) mats[i] = _holoMat;
+                    }
+                    else if (mats[i] == _holoMat && s.Orig[i] != null)
+                    {
+                        mats[i] = s.Orig[i];
+                    }
+                }
                 s.R.sharedMaterials = mats;
             }
             foreach (var r in _hidden) if (r != null) r.enabled = !off;
@@ -815,9 +1007,34 @@ namespace ClassicSlimes
         Vector3 _nearPos;
         public bool Phasing => _ignored.Count > 0;
 
+        [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
+        static bool IsVerticalCorralWall(Collider c)
+        {
+            if (c == null || c.isTrigger || !c.enabled || !c.gameObject.activeInHierarchy) return false;
+            try
+            {
+                var il2 = c.GetIl2CppType();
+                if (il2 != null && string.Equals(il2.Name, "TerrainCollider", StringComparison.Ordinal)) return false;
+            }
+            catch { }
+            string n = c.name ?? "";
+            if (n.IndexOf("floor", StringComparison.OrdinalIgnoreCase) >= 0
+                || n.IndexOf("ground", StringComparison.OrdinalIgnoreCase) >= 0
+                || n.IndexOf("terrain", StringComparison.OrdinalIgnoreCase) >= 0
+                || n.IndexOf("plot", StringComparison.OrdinalIgnoreCase) >= 0
+                || n.IndexOf("plaza", StringComparison.OrdinalIgnoreCase) >= 0
+                || n.IndexOf("island", StringComparison.OrdinalIgnoreCase) >= 0)
+                return false;
+            var b = c.bounds;
+            // Reject flat/horizontal floor slabs so Quantum NEVER disables ground collision!
+            if (b.size.y < 0.8f && (b.size.x > 4f || b.size.z > 4f)) return false;
+            return true;
+        }
+
         static void RefreshWalls()
         {
-            if (Walls.Count > 0 && Walls[0] == null) _wallsAt = -999f;
+            for (int i = 0; i < Walls.Count; i++)
+                if (Walls[i] == null) { _wallsAt = -999f; break; }
             if (Time.time - _wallsAt < 10f) return;
             _wallsAt = Time.time;
             Walls.Clear(); WallSet.Clear();
@@ -828,7 +1045,7 @@ namespace ClassicSlimes
                 {
                     if (root == null) continue;
                     foreach (var c in root.GetComponentsInChildren<Collider>(true))
-                        if (c != null && !c.isTrigger && c.enabled && c.gameObject.activeInHierarchy && WallSet.Add(c.Pointer)) Walls.Add(c);
+                        if (IsVerticalCorralWall(c) && WallSet.Add(c.Pointer)) Walls.Add(c);
                 }
             }
         }
@@ -897,56 +1114,122 @@ namespace ClassicSlimes
             }
         }
 
-        bool InsideIgnoredWall()
+        [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
+        Collider FindIgnoredWall()
         {
-            float r = 0.55f * transform.lossyScale.x;
+            if (_ignoredSet.Count == 0) return null;
+            float r = 0.55f * Mathf.Max(0.3f, transform.lossyScale.x);
             foreach (var c in Physics.OverlapSphere(transform.position, r, ~0, QueryTriggerInteraction.Ignore))
-                if (c != null && _ignoredSet.Contains(c.Pointer)) return true;
-            return false;
+                if (c != null && _ignoredSet.Contains(c.Pointer)) return c;
+            return null;
+        }
+
+        void RefreshOwnColliders()
+        {
+            bool need = _cols == null;
+            if (!need)
+            {
+                for (int i = 0; i < _cols.Length; i++)
+                    if (_cols[i] == null) { need = true; break; }
+            }
+            if (!need) return;
+            var l = new List<Collider>();
+            foreach (var c in GetComponentsInChildren<Collider>()) if (c != null && !c.isTrigger) l.Add(c);
+            _cols = l.ToArray();
+        }
+
+        void PruneIgnoredWalls(Vector3 pos)
+        {
+            for (int i = _ignored.Count - 1; i >= 0; i--)
+            {
+                var w = _ignored[i];
+                if (w == null || !w.enabled || !w.gameObject.activeInHierarchy)
+                {
+                    if (w != null) _ignoredSet.Remove(w.Pointer);
+                    _ignored.RemoveAt(i);
+                    continue;
+                }
+                if (w.bounds.SqrDistance(pos) > 625f) // > 25 m away: restore collision & stop tracking
+                {
+                    if (_cols != null)
+                        foreach (var c in _cols) if (c != null) Physics.IgnoreCollision(c, w, false);
+                    _ignoredSet.Remove(w.Pointer);
+                    _ignored.RemoveAt(i);
+                }
+            }
+            if (_ignored.Count == 0 && _ignoredSet.Count > 0) _ignoredSet.Clear();
         }
 
         void UpdateWalls()
         {
             if (Time.time < _nextWallCheck) return;
             _nextWallCheck = Time.time + 0.3f;
-            bool held = _vac != null && _vac.IsHeld();
+            var pos = transform.position;
+            if (!QuicksilverGlideHelpers.IsFinite(pos)) return;
+            // Classic Island has no corrals: never phase walls on the island and always restore any carried ignores
+            if (ClassicIsland.Built && ClassicIsland.IsOnIsland(pos))
+            {
+                if (_ignored.Count > 0) RestoreWalls();
+                _lastClear = pos; _hasClear = true;
+                return;
+            }
+            if (_ignored.Count > 0) PruneIgnoredWalls(pos);
+            bool held = _vac != null && (_vac.IsHeld() || _vac.IsCaptive());
             bool want = Cfg.QuantumPhaseWalls.Value && !held && U.IsHungry(_emo);
             if (want)
             {
                 RefreshWalls();
-                if (_cols == null)
-                {
-                    var l = new List<Collider>();
-                    foreach (var c in GetComponentsInChildren<Collider>()) if (c != null && !c.isTrigger) l.Add(c);
-                    _cols = l.ToArray();
-                }
-                var pos = transform.position;
+                RefreshOwnColliders();
                 foreach (var w in Walls)
                 {
-                    if (w == null || _ignoredSet.Contains(w.Pointer)) continue;
+                    if (w == null || !w.enabled || !w.gameObject.activeInHierarchy || _ignoredSet.Contains(w.Pointer)) continue;
                     if (w.bounds.SqrDistance(pos) > 400f) continue;
                     foreach (var c in _cols) if (c != null) Physics.IgnoreCollision(c, w, true);
                     _ignored.Add(w); _ignoredSet.Add(w.Pointer);
                 }
-                bool inside = _ignored.Count > 0 && InsideIgnoredWall();
-                if (!inside) { _lastClear = transform.position; _hasClear = true; }
+                bool inside = _ignored.Count > 0 && FindIgnoredWall() != null;
+                if (!inside) { _lastClear = pos; _hasClear = true; }
                 else if (_phaseEnd <= 0f && Cfg.QuantumHologram.Value) StartPhase(0.6f);
                 return;
             }
-            if (_ignored.Count == 0) { _lastClear = transform.position; _hasClear = true; return; }
+            if (_ignored.Count == 0) { _lastClear = pos; _hasClear = true; return; }
             // fed while still inside a wall: it does not finish the pass, it steps back to the side it came from
             // (held by the vacuum -> the vacuum pulls it out; the walls come back once it is out, as before)
-            if (InsideIgnoredWall() && (held || (CoopCompat.IsCoop && !CoopCompat.IsLocallySimulated(_rb)) || !StepBackOutOfWall())) return;
+            var hitWall = FindIgnoredWall();
+            if (hitWall != null && (held || (CoopCompat.IsCoop && !CoopCompat.IsLocallySimulated(_rb)) || !StepBackOutOfWall(hitWall))) return;
             RestoreWalls();
             DropGhostsBeyondWalls();
         }
 
-        bool StepBackOutOfWall()
+        [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
+        bool StepBackOutOfWall(Collider hitWall)
         {
-            if (!_hasClear) return false;
             var pos = transform.position;
-            if ((_lastClear - pos).sqrMagnitude > 16f) return false;   // it teleported meanwhile: wait until it is out, as before
-            var to = _lastClear + Vector3.up * 0.05f;
+            float s = Mathf.Max(0.3f, transform.lossyScale.x);
+            Vector3 to;
+            if (_hasClear && (_lastClear - pos).sqrMagnitude <= 16f && QuicksilverGlideHelpers.IsFinite(_lastClear))
+            {
+                to = _lastClear + Vector3.up * 0.05f;
+            }
+            else if (hitWall != null)
+            {
+                // Fallback when _lastClear is stale/far: step horizontally out of the overlapping corral wall onto solid ground
+                var closest = hitWall.ClosestPoint(pos);
+                var away = pos - closest;
+                away.y = 0f;
+                if (away.sqrMagnitude < 1e-4f) away = pos - hitWall.bounds.center;
+                away.y = 0f;
+                if (away.sqrMagnitude < 1e-4f) away = Vector3.forward;
+                to = pos + away.normalized * (0.95f * s);
+            }
+            else return false;
+
+            // Ensure destination sits above solid ground so stepping out of a wall never pushes Quantum through terrain
+            if (Physics.Raycast(to + Vector3.up * (1.8f * s), Vector3.down, out var gh, 4.5f * s, U.GroundMask, QueryTriggerInteraction.Ignore))
+                to.y = Mathf.Max(to.y, gh.point.y + 0.50f * s);
+            else if (!_hasClear)
+                return false;
+
             if (_rb != null) { _rb.position = to; if (!_rb.isKinematic) _rb.linearVelocity = Vector3.zero; }
             transform.position = to;
             if (Cfg.QuantumHologram.Value) StartPhase(U.Rand(0.4f, 0.6f));
@@ -974,26 +1257,25 @@ namespace ClassicSlimes
             if (g == null) return;
             float s = Mathf.Max(0.3f, transform.lossyScale.x);
             var gPos = g.transform.position;
-            float slopeLift = 0.05f;
-            if (Physics.Raycast(gPos + Vector3.up * (1.4f * s), Vector3.down, out var gh, 3.2f * s, U.GroundMask, QueryTriggerInteraction.Ignore))
+            if (!QuicksilverGlideHelpers.IsFinite(gPos)) { _ghosts.Remove(g); g.Pop(false); return; }
+            if (!Physics.Raycast(gPos + Vector3.up * (1.6f * s), Vector3.down, out var gh, 3.6f * s, U.GroundMask, QueryTriggerInteraction.Ignore)
+                || gh.normal.y < 0.55f
+                || QuicksilverGlideHelpers.IsUnderwater(gh.point, 2.4f, 1.65f))
             {
-                if (QuicksilverGlideHelpers.IsUnderwater(gh.point, 2.4f, 1.65f))
-                {
-                    _ghosts.Remove(g);
-                    g.Pop(true);
-                    return;
-                }
-                gPos = gh.point;
-                slopeLift = 0.06f + Mathf.Clamp((1f - gh.normal.y) * 0.28f * s, 0f, 0.20f * s);
+                _ghosts.Remove(g);
+                g.Pop(true);
+                return;
             }
-            else if (QuicksilverGlideHelpers.IsUnderwater(gPos, 2.4f, 1.65f))
+            float slopeLift = 0.06f + Mathf.Clamp((1f - gh.normal.y) * 0.28f * s, 0f, 0.20f * s);
+            var to = gh.point + Vector3.up * (0.5f * s + slopeLift);
+            if (!QuicksilverGlideHelpers.IsFinite(to)
+                || Physics.CheckSphere(to + Vector3.up * (0.18f * s), 0.26f * s, U.GroundMask, QueryTriggerInteraction.Ignore))
             {
                 _ghosts.Remove(g);
                 g.Pop(true);
                 return;
             }
             var from = transform.position + Vector3.up * (0.5f * s);
-            var to = gPos + Vector3.up * (0.5f * s + slopeLift);
             Fx.Play("FX Despawn", from);
             Snd.Play(Snd.QuantumWarp, from);
             if (_rb != null) { _rb.position = to; if (!_rb.isKinematic) _rb.linearVelocity = Vector3.zero; }
@@ -1031,7 +1313,8 @@ namespace ClassicSlimes
 
         void OnDestroy()
         {
-            foreach (var g in _ghosts) if (g != null) Object.Destroy(g.gameObject);
+            if (_phaseEnd > 0f) try { EndPhase(); } catch { }
+            foreach (var g in _ghosts) if (g != null) g.Pop(false);
             _ghosts.Clear();
             try { RestoreWalls(); } catch { }
             if (_holoMat != null) Object.Destroy(_holoMat);
@@ -1042,12 +1325,25 @@ namespace ClassicSlimes
     {
         public QuantumGhost(IntPtr ptr) : base(ptr) { }
 
+        static readonly List<QuantumGhost> All = new();
         public QuantumSlime Owner;
         float _born, _life, _phase, _nextTurn, _nextWallProbe;
         Vector3 _vel, _scale;
+        bool _popped;
+
+        internal static void ClearAll()
+        {
+            for (int i = All.Count - 1; i >= 0; i--)
+            {
+                var g = All[i];
+                if (g != null) { g._popped = true; Object.Destroy(g.gameObject); }
+            }
+            All.Clear();
+        }
 
         void Start()
         {
+            All.Add(this);
             _born = Time.time;
             _life = U.Rand(40f, 70f);
             _phase = U.Rand(0f, 10f);
@@ -1063,10 +1359,23 @@ namespace ClassicSlimes
             Fx.Play("FX Slime Spawn", transform.position + Vector3.up * 0.5f, 0.7f);
         }
 
+        void OnDestroy()
+        {
+            All.Remove(this);
+        }
+
         void Update()
         {
-            if (Owner == null || Time.time - _born > _life) { Pop(true); return; }
+            if (_popped) return;
+            if (Owner == null || !Owner.isActiveAndEnabled) { Pop(false); return; }
+            if (Time.time - _born > _life || (Owner.transform.position - transform.position).sqrMagnitude > 45f * 45f)
+            {
+                Pop(Time.time - _born > _life);
+                return;
+            }
             float dt = Time.deltaTime;
+            if (!float.IsFinite(dt) || dt <= 0f) return;
+            if (dt > 0.25f) dt = 0.25f;
             if (Time.time > _nextTurn)
             {
                 _nextTurn = Time.time + U.Rand(1.5f, 4f);
@@ -1097,7 +1406,7 @@ namespace ClassicSlimes
             }
             transform.position = p;
             if (_vel.sqrMagnitude > 0.001f)
-                transform.rotation = Quaternion.Slerp(transform.rotation, Quaternion.LookRotation(_vel), dt * 2f);
+                transform.rotation = Quaternion.Slerp(transform.rotation, QuicksilverGlideHelpers.SafeLookRotation(_vel, Vector3.up, transform.rotation), dt * 2f);
             float t = (Time.time + _phase) * 2.4f;
             float sq = Mathf.Sin(t) * 0.07f;
             float flick = (Mathf.Sin(t * 7.3f) > 0.97f) ? 0.92f : 1f;
@@ -1106,6 +1415,8 @@ namespace ClassicSlimes
 
         public void Pop(bool fx)
         {
+            if (_popped) return;
+            _popped = true;
             if (fx)
             {
                 Fx.Play("FX Despawn", transform.position + Vector3.up * 0.5f, 0.7f);
@@ -1131,6 +1442,7 @@ namespace ClassicSlimes
             All.Clear();
             _mosaicSpeaker = null;
             _mosaicSpeakerFrame = -1;
+            MosaicGlint.ClearAll();
         }
         static bool IsAudioLeader(MosaicSlime me)
         {
@@ -1146,7 +1458,8 @@ namespace ClassicSlimes
                     for (int i = All.Count - 1; i >= 0; i--)
                     {
                         var m = All[i];
-                        if (m == null || !m.isActiveAndEnabled || (m._vac != null && m._vac.IsHeld())) continue;
+                        if (m == null) { All.RemoveAt(i); continue; }
+                        if (!m.isActiveAndEnabled || (m._vac != null && m._vac.IsHeld())) continue;
                         float d2 = (m.transform.position - pp).sqrMagnitude;
                         if (d2 < best) { best = d2; _mosaicSpeaker = m; }
                     }
@@ -1162,7 +1475,7 @@ namespace ClassicSlimes
         CalmedByWaterSpray _calm;
         Rigidbody _rb;
         SECTR_PointSource _loop;
-        bool _isLargo, _lastRadiant;
+        bool _isLargo, _lastRadiant, _vacUnlocked;
         double _nextGlint;
         float _nextPull, _nextFlare;
         ParticleSystem _stars;
@@ -1246,6 +1559,11 @@ namespace ClassicSlimes
             }
             bool day = U.IsDay();
             bool held = _vac != null && _vac.IsHeld();
+            if (_isLargo)
+            {
+                if (held) { if (!_vacUnlocked) _vacUnlocked = Behaviours.TryUnlockPediaOnVacHold(gameObject, _vac, rad); }
+                else _vacUnlocked = false;
+            }
             Gfx.SetEmitting(_stars, !held);
             Flares(!held);
             Snd.SetPlaying(_loop, day && !held && IsAudioLeader(this));
@@ -1257,11 +1575,13 @@ namespace ClassicSlimes
             float agit = U.Agitation(_emo);
             _nextGlint = td.HoursFromNow((_isLargo ? 1.35f : 0.65f) * (1f - 0.75f * agit));
             bool calmed = _calm != null && _calm.IsCalmed();
-            if (day && !calmed && _glints.Count < (_isLargo ? 1 : MaxGlints)) SpawnGlint(Mathf.Lerp(7.5f, 30f, agit) * 0.5f);
+            if (day && !calmed && _glints.Count < (_isLargo ? 1 : MaxGlints) && MosaicGlint.ActiveCount < MosaicGlint.MaxGlobalGlints)
+                SpawnGlint(Mathf.Lerp(7.5f, 30f, agit) * 0.5f);
         }
 
         public void SpawnGlint(float radius)
         {
+            if (MosaicGlint.ActiveCount >= MosaicGlint.MaxGlobalGlints) return;
             for (int i = 0; i < 4; i++)
             {
                 float a = U.Rand(0f, Mathf.PI * 2f), r = U.Rand(1.5f, Mathf.Max(2f, radius));
@@ -1291,6 +1611,7 @@ namespace ClassicSlimes
             {
                 var rb = c != null ? c.attachedRigidbody : null;
                 if (rb == null || rb.isKinematic || rb.gameObject == gameObject || !seen.Add(rb.Pointer)) continue;
+                if (CoopCompat.IsCoop && !CoopCompat.IsLocallySimulated(rb)) continue;
                 var eat = rb.GetComponent<SlimeEat>();
                 if (eat == null || eat.SlimeDefinition == null || eat.SlimeDefinition.name.IndexOf("tarr", StringComparison.OrdinalIgnoreCase) >= 0
                     || rb.GetComponent<MosaicSlime>() != null || rb.GetComponent<QuicksilverSlime>() != null) continue;
@@ -1302,7 +1623,7 @@ namespace ClassicSlimes
                 var dir = transform.position - rb.position;
                 dir.y = 0f;
                 float d = dir.magnitude;
-                if (d < 1.8f) continue;
+                if (!float.IsFinite(d) || d < 1.8f) continue;
                 rb.AddForce(dir / d * 1.4f + Vector3.up * 0.6f, ForceMode.VelocityChange);
             }
         }
@@ -1376,6 +1697,8 @@ namespace ClassicSlimes
         {
             All.Remove(this);
             if (_mosaicSpeaker == this) _mosaicSpeaker = null;
+            Snd.SetPlaying(_loop, false);
+            Gfx.SetEmitting(_stars, false);
             if (_glass != null) { _glass.Dispose(); _glass = null; }
             foreach (var g in _glints) if (g != null) Object.Destroy(g.gameObject);
             _glints.Clear();
@@ -1386,16 +1709,41 @@ namespace ClassicSlimes
     {
         public MosaicGlint(IntPtr ptr) : base(ptr) { }
 
+        public const int MaxGlobalGlints = 14;
+        static readonly List<MosaicGlint> All = new();
+        public static int ActiveCount
+        {
+            get
+            {
+                for (int i = All.Count - 1; i >= 0; i--)
+                    if (All[i] == null) All.RemoveAt(i);
+                return All.Count;
+            }
+        }
+
+        internal static void ClearAll()
+        {
+            for (int i = All.Count - 1; i >= 0; i--)
+            {
+                var g = All[i];
+                if (g != null) { g._ended = true; Object.Destroy(g.gameObject); }
+            }
+            All.Clear();
+        }
+
         enum State { Suspended, Ready, Free }
         public MosaicSlime Owner;
         State _state = State.Suspended;
         double _stateEnd;
-        float _phase, _spin;
+        float _phase, _spin, _expireAt;
+        bool _ended;
         GameObject _fx, _core;
 
         void Start()
         {
+            All.Add(this);
             _phase = U.Rand(0f, 6f);
+            _expireAt = Time.time + 120f;
             var sc = SceneContext.Instance;
             var td = sc != null ? sc.TimeDirector : null;
             _stateEnd = td != null ? td.HoursFromNow(1f * U.Rand(0.8f, 1.2f)) : 0d;      // SR1: suspended for ~1 game hour
@@ -1404,13 +1752,24 @@ namespace ClassicSlimes
 
         void Update()
         {
-            if (Owner == null || !Owner.isActiveAndEnabled) { Destroy(gameObject); return; }
+            if (_ended) return;
+            if (Owner == null || !Owner.isActiveAndEnabled
+                || Time.time >= _expireAt
+                || (Owner.transform.position - transform.position).sqrMagnitude > 60f * 60f)
+            {
+                _ended = true;
+                Destroy(gameObject);
+                return;
+            }
             var sc = SceneContext.Instance;
             var td = sc != null ? sc.TimeDirector : null;
             if (td == null) return;
+            float dt = Time.deltaTime;
+            if (!float.IsFinite(dt) || dt <= 0f) return;
+            if (dt > 0.25f) dt = 0.25f;
             float t = Time.time + _phase;
             float spinSpeed = _state == State.Suspended ? 40f : 160f;
-            _spin += Time.deltaTime * spinSpeed;
+            _spin += dt * spinSpeed;
             var bb = _core != null ? _core.GetComponent<Billboard>() : null;
             if (bb != null) bb.Spin = spinSpeed;
             float pulse = _state == State.Suspended ? 1f + Mathf.Sin(t * 2f) * 0.12f : 1.25f + Mathf.Sin(t * 9f) * 0.25f;
@@ -1419,14 +1778,14 @@ namespace ClassicSlimes
             switch (_state)
             {
                 case State.Suspended:
-                    transform.position += Vector3.up * (Mathf.Sin(t * 0.8f) * 0.08f * Time.deltaTime);
+                    transform.position += Vector3.up * (Mathf.Sin(t * 0.8f) * 0.08f * dt);
                     if (td.HasReached(_stateEnd)) { _state = State.Ready; _stateEnd = td.HoursFromNow(0.5f); }
                     break;
                 case State.Ready:
                     if (td.HasReached(_stateEnd)) { _state = State.Free; _stateEnd = td.HoursFromNow(0.5f); }
                     break;
                 case State.Free:
-                    var drift = new Vector3(Mathf.Sin(t * 0.7f), -1.2f, Mathf.Cos(t * 0.6f)) * (0.55f * Time.deltaTime);
+                    var drift = new Vector3(Mathf.Sin(t * 0.7f), -1.2f, Mathf.Cos(t * 0.6f)) * (0.55f * dt);
                     var next = transform.position + drift;
                     if (QuicksilverGlideHelpers.IsIslandSea(next, 0.20f)
                         || Physics.Linecast(transform.position, next + Vector3.down * 0.22f, QuicksilverGlideHelpers.WaterMask, QueryTriggerInteraction.Collide))
@@ -1445,11 +1804,13 @@ namespace ClassicSlimes
 
         void Burst()
         {
+            if (_ended) return;
+            _ended = true;
             var p = transform.position;
             Fx.Play("FX FireSlimeDeath", p);
             Snd.PlayThrottled(Snd.GlintBlast, p, "glintBlast", 2.5f);
             int ignited = 0; bool hitPlayer = false;
-            if (Cfg.MosaicGlintFire.Value)
+            if (Cfg.MosaicGlintFire.Value && Time.timeScale > 0f && SceneContext.Instance != null)
             {
                 foreach (var c in Physics.OverlapSphere(p, 3.5f, U.SlimeMask, QueryTriggerInteraction.Ignore))
                 {
@@ -1464,12 +1825,15 @@ namespace ClassicSlimes
 
         public void Fizzle()
         {
+            if (_ended) return;
+            _ended = true;
             Fx.Play("FX waterSplat", transform.position, 0.6f);
             Destroy(gameObject);
         }
 
         void OnDestroy()
         {
+            All.Remove(this);
             if (_fx != null) Fx.Stop(_fx);
         }
     }
@@ -1671,7 +2035,15 @@ namespace ClassicSlimes
         void OnDestroy()
         {
             foreach (var k in _noHopKeys) NoHop.Remove(k);
+            _noHopKeys.Clear();
+            Snd.SetPlaying(_loop, false);
+            Gfx.SetEmitting(_crackle, false);
+            Gfx.SetEmitting(_shine, false);
+            SetNoForces(false);
+            SetRunnerConstraints(false);
             _posture.Restore();
+            _trail.Dispose();
+            _swaps.Clear();
         }
 
         static float YawOf(Vector3 v) => Mathf.Atan2(v.x, v.z) * Mathf.Rad2Deg;
@@ -1832,8 +2204,9 @@ namespace ClassicSlimes
         {
             if (!Cfg.QuicksilverRuns.Value || _rb == null || _rb.isKinematic || IsSeated || IsVacCaptured() || Time.time < _climbUntil)
                 return;
+            if (CoopCompat.IsCoop && !CoopCompat.IsLocallySimulated(_rb)) return;
             var v = _rb.linearVelocity;
-            if (v.y <= 0.20f) return;
+            if (!QuicksilverGlideHelpers.IsFinite(v) || v.y <= 0.20f) return;
 
             bool isActorHit = col != null && col.gameObject != null
                 && (col.gameObject.layer == 15 || col.rigidbody != null);
@@ -1849,7 +2222,8 @@ namespace ClassicSlimes
             }
 
             // Terrain / curb / boulder contact: clamp vertical rebound relative to terrain slope (<= 1.35 m/s)
-            float slopeVy = Vector3.ProjectOnPlane(new Vector3(v.x, 0f, v.z), _smoothedNormal).y;
+            var nrm = QuicksilverGlideHelpers.IsFinite(_smoothedNormal) && _smoothedNormal.sqrMagnitude > 1e-4f ? _smoothedNormal : Vector3.up;
+            float slopeVy = Vector3.ProjectOnPlane(new Vector3(v.x, 0f, v.z), nrm).y;
             float maxUp = Mathf.Clamp(slopeVy + 0.60f, 0.15f, _onTrack ? 1.15f : 1.35f);
             if (v.y > maxUp)
             {
@@ -1887,7 +2261,14 @@ namespace ClassicSlimes
             Sense();
             float s = Mathf.Max(0.3f, transform.lossyScale.x);
             float now = Time.time, dt = Time.fixedDeltaTime;
+            if (!float.IsFinite(dt) || dt <= 1e-5f) return;
+            if (dt > 0.1f) dt = 0.1f;
+            if (!float.IsFinite(_yaw)) { _yaw = 0f; _yawVel = 0f; }
+            if (!float.IsFinite(_yawVel)) _yawVel = 0f;
+            if (!QuicksilverGlideHelpers.IsFinite(_upDir) || _upDir.sqrMagnitude < 1e-4f) _upDir = Vector3.up;
+            if (!QuicksilverGlideHelpers.IsFinite(_smoothedNormal) || _smoothedNormal.sqrMagnitude < 1e-4f) _smoothedNormal = Vector3.up;
             var pos = transform.position;
+            if (!QuicksilverGlideHelpers.IsFinite(pos)) return;
             _trail.CheckTeleportGuard(pos);
 
             bool charged = Charged;
@@ -1910,13 +2291,33 @@ namespace ClassicSlimes
             bool onTrack = QuicksilverTrackBridge.TryGetFlow(pos, 26f, out var trackCenter, out var trackTan, out float trackWidth);
             _onTrack = onTrack;
 
+            // Boundary / Slime Sea emergency recovery: never let Quicksilver yeet itself off the Canyon Track into the Slime Sea!
+            if (QuicksilverGlideHelpers.IsIslandSea(pos, 2.0f)
+                || (onTrack && !hasGround && pos.y < trackCenter.y - 3.5f))
+            {
+                Vector3 recoverTarget = onTrack ? trackCenter : (_homeSet ? _home : pos);
+                if (Physics.Raycast(recoverTarget + Vector3.up * 6f, Vector3.down, out var recHit, 16f, U.GroundMask, QueryTriggerInteraction.Ignore)
+                    && !QuicksilverGlideHelpers.IsIslandSea(recHit.point, 1.5f))
+                {
+                    Vector3 safe = recHit.point + Vector3.up * (0.50f * s);
+                    _rb.position = safe;
+                    transform.position = safe;
+                    _rb.linearVelocity = onTrack ? trackTan * 6.5f : Vector3.zero;
+                    _rb.angularVelocity = Vector3.zero;
+                    _trail.ClearImmediate();
+                    if (onTrack) _yaw = YawOf(trackTan);
+                    return;
+                }
+            }
+
             // Truly airborne (> 1.6 m above ground or no ground below): hard-cap upward vy immediately & pull down!
             if (!hasGround || clearance > adhereMax)
             {
                 var airV = _rb.linearVelocity;
+                if (!QuicksilverGlideHelpers.IsFinite(airV)) airV = Vector3.zero;
                 if (airV.y > 0.65f) airV.y = 0.65f;
                 if (airV.y > -0.35f) airV.y = Mathf.MoveTowards(airV.y, -0.35f, 48f * dt);
-                if (onTrack && !aimed)
+                if (onTrack && (!aimed || !tired))
                 {
                     var toDeck = trackCenter - pos;
                     toDeck.y = 0f;
@@ -1937,7 +2338,7 @@ namespace ClassicSlimes
                 _smoothedNormal = Vector3.Slerp(_smoothedNormal, Vector3.up, 1f - Mathf.Exp(-10f * dt)).normalized;
                 _upDir = Vector3.Slerp(_upDir, Vector3.up, 1f - Mathf.Exp(-12f * dt)).normalized;
                 _smoothedYawRate = Mathf.Lerp(_smoothedYawRate, 0f, 1f - Mathf.Exp(-8f * dt));
-                _rb.MoveRotation(Quaternion.LookRotation(Quaternion.Euler(0f, _yaw, 0f) * Vector3.forward, _upDir));
+                _rb.MoveRotation(QuicksilverGlideHelpers.SafeLookRotation(Quaternion.Euler(0f, _yaw, 0f) * Vector3.forward, _upDir, _rb.rotation));
                 return;
             }
 
@@ -2015,9 +2416,9 @@ namespace ClassicSlimes
                 speed = Mathf.Min(Mathf.Max(FleeSpeed, _plSpeed * 1.35f + 4.2f) * (charged ? 1.22f : 1f), MaxSpeed * (charged ? 1.18f : 1f));
                 if (aimed) speed *= Mathf.Lerp(0.44f, 0.70f, _stamina);
                 var awayDir = plDist > 0.01f ? away / plDist : curHorizDir;
-                if (onTrack && !aimed)
+                if (onTrack)
                 {
-                    // Fleeing on the raceway stays locked to the circuit corridor instead of bolting sideways up mountain walls!
+                    // Fleeing on the raceway stays locked to the circuit corridor (even while resisting vac suction) instead of bolting sideways off canyon cliffs!
                     var along = Vector3.Dot(awayDir, trackTan) >= -0.35f ? trackTan : -trackTan;
                     float fleeCenterPull = absLat > softTrackMargin
                         ? (lateralErr > 0f ? -1f : 1f) * (0.95f + Mathf.Clamp((absLat - softTrackMargin) * 0.85f, 0f, 2.0f))
@@ -2029,15 +2430,18 @@ namespace ClassicSlimes
                 if (aimed)
                 {
                     if (now > _nextJink) { _nextJink = now + U.Rand(0.35f, 0.75f); if (U.Rng.NextDouble() < 0.55) _jinkSide = -_jinkSide; }
-                    var side = Vector3.Cross(Vector3.up, _vacFwd); side.y = 0f;
+                    // On the raceway, jink laterally within the safe deck width instead of off the edge
+                    if (onTrack && absLat > softTrackMargin * 0.75f) _jinkSide = lateralErr > 0f ? -1f : 1f;
+                    var side = onTrack ? trackRight : Vector3.Cross(Vector3.up, _vacFwd); side.y = 0f;
                     if (side.sqrMagnitude > 1e-4f)
                     {
                         var sn = side.normalized;
-                        var cand1 = (sn * (0.52f * _jinkSide) + awayDir).normalized;
+                        float jinkGain = onTrack ? 0.36f : 0.52f;
+                        var cand1 = (sn * (jinkGain * _jinkSide) + awayDir).normalized;
                         if (Look(pos, baseY, cand1, s, speed, maxDrop, out _) == Ahead.Clear) idealDir = cand1;
                         else
                         {
-                            var cand2 = (sn * (-0.52f * _jinkSide) + awayDir).normalized;
+                            var cand2 = (sn * (-jinkGain * _jinkSide) + awayDir).normalized;
                             if (Look(pos, baseY, cand2, s, speed, maxDrop, out _) == Ahead.Clear)
                             {
                                 _jinkSide = -_jinkSide;
@@ -2230,6 +2634,8 @@ namespace ClassicSlimes
 
             float prevYaw = _yaw;
             _yaw = Mathf.SmoothDampAngle(_yaw, desiredYaw, ref _yawVel, smoothTime, maxYawSpeed, dt);
+            if (!float.IsFinite(_yaw)) { _yaw = float.IsFinite(desiredYaw) ? desiredYaw : 0f; _yawVel = 0f; }
+            if (!float.IsFinite(_yawVel)) _yawVel = 0f;
             float instYawRate = dt > 1e-4f ? Mathf.DeltaAngle(prevYaw, _yaw) / dt : 0f;
             _smoothedYawRate = Mathf.Lerp(_smoothedYawRate, instYawRate, 1f - Mathf.Exp(-12f * dt));
 
@@ -2296,9 +2702,10 @@ namespace ClassicSlimes
             }
 
             var v = _rb.linearVelocity;
+            if (!QuicksilverGlideHelpers.IsFinite(v)) v = Vector3.zero;
 
             // Strengthened lateral deck-lock spring outside +/-3.2 m on the 10 m raceway: damp outward drift immediately
-            if (onTrack && !aimed && absLat > softTrackMargin)
+            if (onTrack && (!aimed || !tired) && absLat > softTrackMargin)
             {
                 float latVel = Vector3.Dot(v, trackRight);
                 if (latVel * lateralErr > 0f)
@@ -2325,6 +2732,7 @@ namespace ClassicSlimes
 
             if (targetVel.y > maxUpY) targetVel.y = maxUpY;
             if (v.y > maxUpY) v.y = maxUpY;
+            if (!QuicksilverGlideHelpers.IsFinite(targetVel)) targetVel = Vector3.zero;
             _rb.linearVelocity = v;
 
             var dv = targetVel - v;
@@ -2333,7 +2741,8 @@ namespace ClassicSlimes
             float maxDv = gripBase * (charged || surging ? 1.45f : 1f) * (tired ? 0.42f : 1f) * dt;
             if (dv.magnitude > maxDv) dv = dv.normalized * maxDv;
             if (v.y + dv.y > maxUpY) dv.y = Mathf.Min(dv.y, maxUpY - v.y);
-            _rb.AddForce(dv, ForceMode.VelocityChange);
+            if (QuicksilverGlideHelpers.IsFinite(dv))
+                _rb.AddForce(dv, ForceMode.VelocityChange);
 
             // Speed-proportional aerodynamic downforce keeps Quicksilver glued over rolling hills, crests & banked turns
             if (crestAdhesionBand)
@@ -2358,11 +2767,15 @@ namespace ClassicSlimes
             _upDir = Vector3.Slerp(_upDir, wantUp, 1f - Mathf.Exp(-14f * dt)).normalized;
             var lookFwd = Vector3.ProjectOnPlane(dir, _upDir);
             if (lookFwd.sqrMagnitude < 1e-4f) lookFwd = dir;
-            lookFwd.Normalize();
-            if (lookFwd.y < -0.14f) { lookFwd.y = -0.14f; lookFwd.Normalize(); }
-            var rootRot = Quaternion.LookRotation(lookFwd, _upDir);
+            if (lookFwd.sqrMagnitude > 1e-6f) lookFwd.Normalize();
+            if (lookFwd.y < -0.14f) { lookFwd.y = -0.14f; if (lookFwd.sqrMagnitude > 1e-6f) lookFwd.Normalize(); }
+            var rootRot = QuicksilverGlideHelpers.SafeLookRotation(lookFwd, _upDir, _rb.rotation);
             if (!_posture.HasVisualRoot)
-                rootRot = rootRot * Quaternion.Euler(_posture.PitchDeg, 0f, _posture.RollDeg);
+            {
+                float pDeg = float.IsFinite(_posture.PitchDeg) ? _posture.PitchDeg : 0f;
+                float rDeg = float.IsFinite(_posture.RollDeg) ? _posture.RollDeg : 0f;
+                rootRot = rootRot * Quaternion.Euler(pDeg, 0f, rDeg);
+            }
             _rb.MoveRotation(rootRot);
         }
 
@@ -2408,7 +2821,7 @@ namespace ClassicSlimes
                 return;
             }
             _rb.linearVelocity = _climbDir * 1.2f + Vector3.up * (ClimbSpeed * (charged ? 1.4f : 1f) * Mathf.Sqrt(s));
-            _rb.MoveRotation(Quaternion.Slerp(_rb.rotation, Quaternion.LookRotation(_climbDir, Vector3.up), 12f * Time.fixedDeltaTime));
+            _rb.MoveRotation(Quaternion.Slerp(_rb.rotation, QuicksilverGlideHelpers.SafeLookRotation(_climbDir, Vector3.up, _rb.rotation), 12f * Mathf.Clamp(Time.fixedDeltaTime, 0f, 0.1f)));
         }
 
         /// <summary>Dev: runner state.</summary>
@@ -2424,6 +2837,11 @@ namespace ClassicSlimes
         void OnDisable()
         {
             try { if (_chargedLook) SetChargedLook(false); } catch { }
+            Snd.SetPlaying(_loop, false);
+            Gfx.SetEmitting(_crackle, false);
+            Gfx.SetEmitting(_shine, false);
+            try { if (_crackle != null) _crackle.Clear(true); } catch { }
+            try { if (_shine != null) _shine.Clear(true); } catch { }
             SetNoForces(false);
             SetRunnerConstraints(false);
             _posture.Restore();
@@ -2535,7 +2953,9 @@ namespace ClassicSlimes
             float s = Mathf.Max(0.3f, transform.lossyScale.x);
 
             var vel = !kinematic ? _rb.linearVelocity : Vector3.zero;
-            if (!heldOrSeated && !kinematic && Cfg.QuicksilverRuns.Value && Time.time >= _climbUntil && vel.y > 1.35f)
+            if (!QuicksilverGlideHelpers.IsFinite(vel)) vel = Vector3.zero;
+            bool localSim = !CoopCompat.IsCoop || CoopCompat.IsLocallySimulated(_rb);
+            if (localSim && !heldOrSeated && !kinematic && Cfg.QuicksilverRuns.Value && Time.time >= _climbUntil && vel.y > 1.35f)
             {
                 vel.y = 1.35f;
                 _rb.linearVelocity = vel;
@@ -2562,6 +2982,8 @@ namespace ClassicSlimes
             bool rad = IsRadiant;
             if (on)
             {
+                if (_swaps.Count > 0) SetChargedLook(false);
+                _chargedLook = true;
                 _swaps.Clear();
                 foreach (var r in GetComponentsInChildren<Renderer>())
                 {
@@ -2578,7 +3000,7 @@ namespace ClassicSlimes
                         if (!isRadMat && !isBaseMat) continue;
                         var radMat = RadiantLooks.QsRadiantChargedMat;
                         var target = (isRadMat || rad) ? (radMat != null ? radMat : Visuals.QsChargedMat) : Visuals.QsChargedMat;
-                        if (target == null || m == target) continue;
+                        if (target == null || !Fx.HealthyMaterial(target) || m == target) continue;
                         _swaps.Add(new Swap { R = r, I = i, Orig = m, Applied = target });
                         mats[i] = target;
                         any = true;
@@ -2589,7 +3011,7 @@ namespace ClassicSlimes
             }
             foreach (var sw in _swaps)
             {
-                if (sw.R == null) continue;
+                if (sw.R == null || sw.Orig == null) continue;
                 var mats = sw.R.sharedMaterials;
                 if (mats == null || sw.I >= mats.Length || mats[sw.I] != sw.Applied) continue;   // re-applied by the game meanwhile
                 mats[sw.I] = sw.Orig;
@@ -2746,7 +3168,7 @@ namespace ClassicSlimes
         Vacuumable _vac;
         CalmedByWaterSpray _calm;
         Rigidbody _rb;
-        bool _disguised, _debugged, _inBurst, _lastRadiant, _spawnGrounded;
+        bool _disguised, _debugged, _inBurst, _lastRadiant, _spawnGrounded, _vacUnlocked;
         float _nextDisguise, _disguiseUntil, _nextFlicker, _flickerEnd, _heldTime;
         float _nextBlink, _rubberAt = -1f, _calmUntil, _nextJitter, _nextWaterFx, _nextHeldFx;
         int _blinkFrame = -10, _swRefreshFrames;
@@ -2791,15 +3213,17 @@ namespace ClassicSlimes
         static void ApplyMaskAndFlash(string matKey, Texture tex, bool wantFlash, ref bool flashOn, ref bool flashSaved, Color[] orig, Color[] cols)
         {
             if (!Visuals.Mats.TryGetValue(matKey, out var m) || m == null) return;
-            if (tex != null) m.SetTexture("_ColorMask", tex);
+            if (tex != null && m.HasProperty("_ColorMask")) m.SetTexture("_ColorMask", tex);
             if (!flashSaved)
             {
-                for (int i = 0; i < FlashProps.Length; i++) orig[i] = m.GetColor(FlashProps[i]);
+                for (int i = 0; i < FlashProps.Length; i++)
+                    orig[i] = m.HasProperty(FlashProps[i]) ? m.GetColor(FlashProps[i]) : Color.white;
                 flashSaved = true;
             }
             if (wantFlash == flashOn) return;
             flashOn = wantFlash;
-            for (int i = 0; i < FlashProps.Length; i++) m.SetColor(FlashProps[i], wantFlash ? cols[i] : orig[i]);
+            for (int i = 0; i < FlashProps.Length; i++)
+                if (m.HasProperty(FlashProps[i])) m.SetColor(FlashProps[i], wantFlash ? cols[i] : orig[i]);
         }
 
         /// <summary>
@@ -2926,9 +3350,24 @@ namespace ClassicSlimes
             _nextJitter = now + U.Rand(1f, 3f);
         }
 
+        void OnDisable()
+        {
+            if (_disguised) Reveal(false);
+            _rubberAt = -1f;
+            _heldTime = 0f;
+            _fleePendingAt = -1f;
+            _fleeUntil = 0f;
+            _flickerEnd = 0f;
+            Gfx.SetEmitting(_pixels, false);
+            Gfx.SetEmitting(_trail, false);
+            if (_ribbon != null) { _ribbon.emitting = false; _ribbon.Clear(); }
+            if (_ribbon2 != null) { _ribbon2.emitting = false; _ribbon2.Clear(); }
+        }
+
         void OnDestroy()
         {
             All.Remove(this);
+            for (int i = All.Count - 1; i >= 0; i--) if (All[i] == null) All.RemoveAt(i);
             try
             {
                 if (All.Count == 0)
@@ -2977,6 +3416,28 @@ namespace ClassicSlimes
             catch { }
             _flashOn = false;
             _flashOnRad = false;
+            _maskFrame = -1;
+            _nextMask = 0f;
+            _nextStrip = 0f;
+            _burstUntil = 0f;
+            _nextBurst = 0f;
+            _wasBurst = false;
+            _faces = null;
+            var deadKeys = new List<(IntPtr, bool)>();
+            foreach (var kv in Disguises)
+            {
+                if (kv.Value == null || !MaterialsOk(kv.Value) || !FaceOk(kv.Value._face))
+                    deadKeys.Add(kv.Key);
+            }
+            foreach (var k in deadKeys)
+            {
+                if (Disguises.TryGetValue(k, out var dead) && dead != null)
+                {
+                    DisguisePtrs.Remove(dead.Pointer);
+                    try { Object.Destroy(dead); } catch { }
+                }
+                Disguises.Remove(k);
+            }
             All.Clear();
         }
 
@@ -2992,8 +3453,15 @@ namespace ClassicSlimes
 
         public static void RevertAllForSave()
         {
+            for (int i = All.Count - 1; i >= 0; i--)
+                if (All[i] == null) All.RemoveAt(i);
             foreach (var g in All.ToArray())
-                if (g != null && g._disguised) g.Reveal(false);
+            {
+                if (g == null) continue;
+                bool showingDisguise = g._disguised
+                    || (g._app != null && g._app.Appearance != null && DisguisePtrs.Contains(g._app.Appearance.Pointer));
+                if (showingDisguise) g.Reveal(false);
+            }
         }
 
         void Update()
@@ -3004,7 +3472,7 @@ namespace ClassicSlimes
                 Behaviours.RefreshSquashWobble(gameObject, false);
             }
             try { AnimateMask(); } catch { }
-            if (_app != null && _app.Appearance != null && !DisguisePtrs.Contains(_app.Appearance.Pointer) && _app.Appearance != _own)
+            if (_app != null && _app.Appearance != null && !DisguisePtrs.Contains(_app.Appearance.Pointer) && (_own == null || _app.Appearance.Pointer != _own.Pointer))
             {
                 _own = _app.Appearance;
                 _disguised = false;
@@ -3041,6 +3509,7 @@ namespace ClassicSlimes
                 _wasHeld = true;
                 _fleeUntil = 0f;
                 if (_disguised) Reveal(true);
+                if (!_vacUnlocked) _vacUnlocked = Behaviours.TryUnlockPediaOnVacHold(gameObject, _vac, IsRadiant);
                 _heldTime += Time.deltaTime;
                 // falling apart in the vacuum: constant tearing and a pixel spray until it is debugged
                 TriggerBurst(0.1f);
@@ -3048,6 +3517,7 @@ namespace ClassicSlimes
                 if (_heldTime > 1.2f && !_debugged && CoopCompat.IsHeldByLocalVac(_vac)) Debug();
                 return;
             }
+            _vacUnlocked = false;
             _heldTime = 0f;
             // caught (its disguise blown) and thrown or let go: it panics and runs off as soon as it lands
             bool launched = false;
@@ -3067,7 +3537,8 @@ namespace ClassicSlimes
             if (_rubberAt > 0f && now > _rubberAt)   // lag: snaps back to where it blinked from
             {
                 _rubberAt = -1f;
-                if (!_disguised && !launched && _rb != null && !_rb.isKinematic) Jump(_rubberPos, false, false);
+                if (!_disguised && !launched && _rb != null && !_rb.isKinematic && (!CoopCompat.IsCoopActive || CoopCompat.IsLocallySimulated(_rb)))
+                    Jump(_rubberPos, false, false);
             }
             if (!Cfg.GlitchDisguise.Value || DevNoDisguise) { if (_disguised) Reveal(false); }
             else if (calm) { if (_disguised) Reveal(true); }
@@ -3087,6 +3558,7 @@ namespace ClassicSlimes
 
         void UpdateDisguise(float now)
         {
+            if (_disguise == null || !MaterialsOk(_disguise)) { Reveal(false); return; }
             if (_flickerEnd > 0f)
             {
                 if (now > _flickerEnd) { _flickerEnd = 0f; Apply(_disguise); }
@@ -3203,7 +3675,7 @@ namespace ClassicSlimes
 
         void Flee(float now)
         {
-            if (_rb == null || _rb.isKinematic) return;
+            if (_rb == null || _rb.isKinematic || (CoopCompat.IsCoopActive && !CoopCompat.IsLocallySimulated(_rb))) return;
             float s = Mathf.Max(0.3f, transform.lossyScale.x);
             var pos = transform.position;
             var pl = CoopCompat.NearestPlayer(pos, out var nearPlPos, out _);
@@ -3244,7 +3716,7 @@ namespace ClassicSlimes
             // Project flee hop cleanly along uphill slopes so it clears terrain without clipping into hillsides
             float hopVy = Mathf.Clamp(Mathf.Max(0f, slopeDir.y) * FleeHop + FleeLift, FleeLift, FleeLift + 2.4f);
             _rb.linearVelocity = new Vector3(slopeDir.x * FleeHop, hopVy, slopeDir.z * FleeHop);
-            _rb.MoveRotation(Quaternion.LookRotation(dir, Vector3.up));
+            _rb.MoveRotation(QuicksilverGlideHelpers.SafeLookRotation(dir, Vector3.up, _rb.rotation));
             if (_pixels != null) _pixels.Emit(U.Rng.Next(2, 5));
             if (U.Rng.NextDouble() < 0.4) TriggerBurst(U.Rand(0.06f, 0.14f));
         }
@@ -3271,6 +3743,7 @@ namespace ClassicSlimes
             float now = Time.time;
             _nextBlink = now + U.Rand(10f, 25f);
             if (_rb == null || (_rb.isKinematic && !dev) || (_vac != null && _vac.IsHeld())) return;
+            if (!dev && CoopCompat.IsCoopActive && !CoopCompat.IsLocallySimulated(_rb)) return;
             float s = Mathf.Max(0.3f, transform.lossyScale.x);
             if (!dev && !U.Grounded(transform, s)) return;
             var from = transform.position;
@@ -3288,6 +3761,7 @@ namespace ClassicSlimes
 
         void Jump(Vector3 to, bool big, bool isGroundPoint = true)
         {
+            if (!QuicksilverGlideHelpers.IsFinite(to)) return;
             float s = Mathf.Max(0.3f, transform.lossyScale.x);
             var from = transform.position;
             // Re-sample exact MeshCollider surface at destination so both blink targets and rubber-band returns stay grounded without clipping or floating
@@ -3299,10 +3773,10 @@ namespace ClassicSlimes
                 slopeComp = 0.06f + Mathf.Clamp((1f - gh.normal.y) * 0.32f * s, 0f, 0.22f * s);
                 to = gh.point + Vector3.up * (0.5f * s + slopeComp);
             }
-            else if (isGroundPoint)
+            else
             {
                 if (QuicksilverGlideHelpers.IsUnderwater(to, 2.4f, 1.65f)) return;
-                to += Vector3.up * (0.5f * s + 0.06f);
+                if (isGroundPoint) to += Vector3.up * (0.5f * s + 0.06f);
             }
             if (_burst != null) _burst.Emit(big ? 16 : 9);
             Fx.Play("FX Despawn", from + Vector3.up * (0.5f * s), big ? 0.45f : 0.3f);
@@ -3319,8 +3793,11 @@ namespace ClassicSlimes
 
         void Debug()
         {
+            if (_debugged) return;
             _debugged = true;
+            if (_disguised) Reveal(false);
             bool rad = IsRadiant;
+            if (!_vacUnlocked) _vacUnlocked = Behaviours.TryUnlockPediaOnVacHold(gameObject, _vac, rad, requireHeld: false);
             var p = transform.position + Vector3.up * 0.5f;
             if (rad)
             {
@@ -3332,6 +3809,8 @@ namespace ClassicSlimes
             else Fx.Play("fxNewbuckExplosion_small", p);
             Fx.Play("FX Despawn", p);
             Snd.Play(Snd.GlitchSplit, p);
+            if (_ribbon != null) { _ribbon.emitting = false; _ribbon.Clear(); }
+            if (_ribbon2 != null) { _ribbon2.emitting = false; _ribbon2.Clear(); }
             if (_burst != null)   // the last pixels stay behind
             {
                 try { _burst.Emit(30); _burst.transform.SetParent(null, true); Destroy(_burst.gameObject, 1.5f); } catch { }
@@ -3340,11 +3819,81 @@ namespace ClassicSlimes
             try
             {
                 int reward = Cfg.GlitchDebugReward.Value * (rad ? 4 : 1);
-                if (reward > 0) SceneContext.Instance.PlayerState.AddCurrency(CurrencyDefinitionExtensions.GetDefaultCurrencyIfNull(null), reward, true, null);
+                var sc = SceneContext.Instance;
+                if (reward > 0 && sc != null && sc.PlayerState != null)
+                    sc.PlayerState.AddCurrency(CurrencyDefinitionExtensions.GetDefaultCurrencyIfNull(null), reward, true, null);
             }
             catch (Exception e) { ClassicSlimesMod.Log.Warning("Glitch reward: " + e.Message); }
-            try { Destroyer.DestroyActor(gameObject, "ClassicSlimes.GlitchDebugged", false); }
+            try
+            {
+                foreach (var sw in GetComponentsInChildren<SquashWobbleViaShader>(true))
+                {
+                    if (sw == null) continue;
+                    try { sw.ClearGlobalArrayIndex(); sw.enabled = false; } catch { }
+                }
+            }
+            catch { }
+            try { CoopCompat.DestroySharedActor(gameObject, "ClassicSlimes.GlitchDebugged", false); }
             catch { Destroy(gameObject); }
+        }
+
+        static bool MaterialsOk(SlimeAppearance a)
+        {
+            if (a == null) return false;
+            try
+            {
+                var structs = a._structures;
+                if (structs == null || structs.Length == 0) return false;
+                bool hasBody = false;
+                foreach (var st in structs)
+                {
+                    if (st == null || st.Element == null) continue;
+                    if (st.Element.Type == SlimeAppearanceElement.ElementType.FACE) continue;
+                    var mats = st.DefaultMaterials;
+                    if (mats == null || mats.Length == 0)
+                    {
+                        if (st.Element.Type == SlimeAppearanceElement.ElementType.BODY) return false;
+                        continue;
+                    }
+                    foreach (var m in mats)
+                    {
+                        if (!Fx.HealthyMaterial(m)) return false;
+                        if (m.name == "QuantumHoloBody") return false;
+                    }
+                    if (st.Element.Type == SlimeAppearanceElement.ElementType.BODY) hasBody = true;
+                }
+                return hasBody;
+            }
+            catch { return false; }
+        }
+
+        static bool FaceOk(SlimeFace f)
+        {
+            if (f == null) return false;
+            try
+            {
+                string fn = f.name ?? "";
+                if (fn.IndexOf("Tarr", StringComparison.OrdinalIgnoreCase) >= 0
+                    || fn.IndexOf("Gordo", StringComparison.OrdinalIgnoreCase) >= 0
+                    || fn.IndexOf("Glitch", StringComparison.OrdinalIgnoreCase) >= 0
+                    || fn.IndexOf("Quicksilver", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return false;
+                var exprs = Faces.Read(f);
+                if (exprs == null || exprs.Count == 0) return false;
+                bool hasHappyEye = false;
+                foreach (var (ex, e, m) in exprs)
+                {
+                    if (e != null && !Fx.HealthyMaterial(e)) return false;
+                    if (m != null)
+                    {
+                        if (!Fx.HealthyMaterial(m)) return false;
+                        if ((m.name ?? "").EndsWith("_None", StringComparison.Ordinal)) return false;
+                    }
+                    if (ex == SlimeFace.SlimeExpression.HAPPY && e != null) hasHappyEye = true;
+                }
+                return hasHappyEye;
+            }
+            catch { return false; }
         }
 
         bool BonesOk(SlimeAppearance a)
@@ -3372,6 +3921,7 @@ namespace ClassicSlimes
         {
             bool rad = IsRadiant;
             var candidates = new List<SlimeAppearance>();
+            var seenPtrs = new HashSet<IntPtr>();
             foreach (var c in Physics.OverlapSphere(transform.position, 25f, U.SlimeMask, QueryTriggerInteraction.Ignore))
             {
                 var rb = c != null ? c.attachedRigidbody : null;
@@ -3379,16 +3929,18 @@ namespace ClassicSlimes
                 var ap = rb.GetComponent<SlimeAppearanceApplicator>();
                 var sd = ap != null ? ap.SlimeDefinition : null;
                 var a = ap != null ? ap.Appearance : null;
-                if (a == null) continue;
+                if (a == null || DisguisePtrs.Contains(a.Pointer)) continue;
+                // Skip largos & Tarrs so Glitch never wears oversized/broken hybrid structures
+                if (sd != null && (sd.IsLargo || (sd.name ?? "").IndexOf("Tarr", StringComparison.OrdinalIgnoreCase) >= 0)) continue;
                 if (rad && !RadiantLooks.IsRadiantAppearance(a) && sd != null)
                 {
                     var rbApp = sd.RadiantBase;
                     if (rbApp == null) rbApp = sd.RadiantLargo0;
-                    if (rbApp != null) a = rbApp;
+                    if (rbApp != null && MaterialsOk(rbApp)) a = rbApp;
                 }
                 else if (!rad && RadiantLooks.IsRadiantAppearance(a) && sd != null && sd.AppearancesDefault != null && sd.AppearancesDefault.Length > 0)
                     a = sd.AppearancesDefault[0];
-                if (a != null && !candidates.Contains(a)) candidates.Add(a);
+                if (a != null && seenPtrs.Add(a.Pointer)) candidates.Add(a);
             }
             if (candidates.Count == 0)
             {
@@ -3399,30 +3951,39 @@ namespace ClassicSlimes
                         var d = CottonLibrary.Library.GetSlime(n);
                         if (d == null) continue;
                         var defApp = d.AppearancesDefault != null && d.AppearancesDefault.Length > 0 ? d.AppearancesDefault[0] : null;
-                        var app = rad ? (d.RadiantBase != null ? d.RadiantBase : defApp) : defApp;
-                        if (app != null) candidates.Add(app);
+                        var app = rad ? (d.RadiantBase != null && MaterialsOk(d.RadiantBase) ? d.RadiantBase : defApp) : defApp;
+                        if (app != null && seenPtrs.Add(app.Pointer)) candidates.Add(app);
                     }
                     catch { }
                 }
             }
-            for (int tries = 0; tries < 6 && candidates.Count > 0; tries++)
+            for (int tries = 0; tries < 8 && candidates.Count > 0; tries++)
             {
                 var a = candidates[U.Rng.Next(candidates.Count)];
-                if (!BonesOk(a)) { candidates.Remove(a); continue; }
-                return DisguiseOf(a, rad);
+                if (!BonesOk(a) || !MaterialsOk(a)) { candidates.Remove(a); continue; }
+                var dis = DisguiseOf(a, rad);
+                if (dis != null && MaterialsOk(dis)) return dis;
+                candidates.Remove(a);
             }
             return null;
         }
 
         static SlimeAppearance DisguiseOf(SlimeAppearance a, bool radiant)
         {
-            if (Disguises.TryGetValue((a.Pointer, radiant), out var d) && d != null) return d;
+            if (Disguises.TryGetValue((a.Pointer, radiant), out var d) && d != null)
+            {
+                if (MaterialsOk(d) && (d._face == null || FaceOk(d._face))) return d;
+                DisguisePtrs.Remove(d.Pointer);
+                try { Object.Destroy(d); } catch { }
+                Disguises.Remove((a.Pointer, radiant));
+            }
             d = Object.Instantiate(a);
             d.name = (radiant ? "GlitchRadDisguise_" : "GlitchDisguise_") + a.name;
             d.hideFlags = HideFlags.DontUnloadUnusedAsset;
             if (!radiant) d._appearType = SlimeAppearance.AppearanceType.DEFAULT;
             var face = WrongFace(a._face);
             if (face != null) d._face = face;
+            else if (!FaceOk(d._face)) { Object.Destroy(d); return null; }
             Disguises[(a.Pointer, radiant)] = d;
             DisguisePtrs.Add(d.Pointer);
             return d;
@@ -3430,12 +3991,21 @@ namespace ClassicSlimes
 
         static SlimeFace WrongFace(SlimeFace actual)
         {
-            if (_faces == null)
+            if (_faces == null || _faces.Count == 0)
             {
                 _faces = new List<SlimeFace>();
-                foreach (var f in Resources.FindObjectsOfTypeAll<SlimeFace>()) if (f != null && !_faces.Contains(f)) _faces.Add(f);
+                var seen = new HashSet<IntPtr>();
+                foreach (var f in Resources.FindObjectsOfTypeAll<SlimeFace>())
+                    if (f != null && seen.Add(f.Pointer) && FaceOk(f)) _faces.Add(f);
             }
-            var options = _faces.FindAll(f => f != null && f != actual);
+            IntPtr actPtr = actual != null ? actual.Pointer : IntPtr.Zero;
+            var options = new List<SlimeFace>();
+            for (int i = _faces.Count - 1; i >= 0; i--)
+            {
+                var f = _faces[i];
+                if (f == null || !FaceOk(f)) { _faces.RemoveAt(i); continue; }
+                if (f.Pointer != actPtr) options.Add(f);
+            }
             return options.Count > 0 ? options[U.Rng.Next(options.Count)] : null;
         }
     }
