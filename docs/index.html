@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Classic Slimes — мод для Slime Rancher 2</title>
+  <meta name="description" content="Пять слаймов из первой части, 63 ларго и три гордо в Slime Rancher 2. Скачайте Classic Slimes v1.4.0 и посмотрите трейлер Острова Классики.">
+  <meta name="theme-color" content="#241b4d">
+  <meta property="og:title" content="Classic Slimes • Slime Rancher 2">
+  <meta property="og:description" content="Пять знакомых слаймов возвращаются. Скачайте бесплатный мод и посмотрите трейлер Острова Классики.">
+  <meta property="og:image" content="https://slitvin12.github.io/ClassicSlimes/media/share.png">
+  <meta property="og:image:alt" content="Classic Slimes — пять слаймов на закате">
+  <meta property="og:url" content="https://slitvin12.github.io/ClassicSlimes/">
+  <meta property="og:type" content="website">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="canonical" href="https://slitvin12.github.io/ClassicSlimes/">
+  <link rel="icon" href="media/favicon.png" type="image/png">
+  <link rel="preload" href="media/nunito.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="media/sunset.webp" as="image">
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="responsive.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+<svg width="0" height="0" class="defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v3a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-3"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M6 5q0-2 2-1l12 7q2 1 0 2L8 20q-2 1-2-1z" fill="currentColor" stroke-width="1.5"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14m8-14v14" stroke-width="5"/></symbol>
+  <symbol id="i-up" viewBox="0 0 24 24"><path d="M5 15l7-7 7 7"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M6 18 18 6M6 6h12v12"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+  <symbol id="i-pin" viewBox="0 0 24 24"><circle cx="12" cy="10" r="3"/><path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z"/></symbol>
+  <symbol id="i-github" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 .7a11.5 11.5 0 0 0-3.64 22.42c.57.11.78-.25.78-.55v-2.16c-3.2.69-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.04-.71.08-.69.08-.69 1.15.08 1.76 1.19 1.76 1.19 1.03 1.76 2.69 1.25 3.35.96.1-.75.4-1.25.73-1.54-2.56-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.12-3.05 0 0 .96-.31 3.16 1.18a11.15 11.15 0 0 1 5.76 0c2.2-1.49 3.16-1.18 3.16-1.18.63 1.59.24 2.76.12 3.05.73.81 1.18 1.83 1.18 3.09 0 4.42-2.69 5.39-5.24 5.68.41.36.78 1.06.78 2.13v3.17c0 .31.2.67.79.55A11.5 11.5 0 0 0 12 .7Z"/></symbol>
+  <symbol id="i-star" viewBox="0 0 32 32"><path fill="currentColor" stroke="none" d="M16 0Q18 14 32 16Q18 18 16 32Q14 18 0 16Q14 14 16 0"/></symbol>
+</svg>
+<a class="skip" href="#guide" data-en="Skip to the Slimepedia">К Слаймопедии</a>
+<header>
+  <a class="author" href="https://github.com/slitvin12"><img src="media/icon-glitch.webp" width="45" height="45" alt="">slitvin12</a>
+  <nav aria-label="Разделы" data-label="Navigation">
+    <a data-en="Slimepedia" href="#guide">Слаймопедия</a>
+    <a data-en="Island" href="#trailer">Остров</a>
+    <a data-en="Install" href="#install">Установка</a>
+  </nav>
+  <div class="tools">
+    <a href="?lang=en" id="language" lang="en" aria-label="English">EN</a>
+    <a href="https://github.com/slitvin12/ClassicSlimes" aria-label="GitHub" class="repo"><svg class="ico " aria-hidden="true"><use href="#i-github"/></svg><span>GitHub</span></a>
+    <button type="button" class="menu" aria-label="Меню" data-label="Menu" aria-expanded="false"><i></i><i></i><i></i></button>
+  </div>
+</header>
+<main>
+<section class="hero" id="home">
+  <div class="scenery"><img src="media/sunset.webp" width="1672" height="940" fetchpriority="high" alt=""></div>
+  <div class="intro">
+    <h1 aria-label="Classic Slimes"><img src="media/classic.webp" alt="Classic" width="1189" height="332"><img src="media/slimes.webp" alt="Slimes" width="1066" height="331"><svg class="ico star1" aria-hidden="true"><use href="#i-star"/></svg><svg class="ico star2" aria-hidden="true"><use href="#i-star"/></svg><svg class="ico star3" aria-hidden="true"><use href="#i-star"/></svg></h1>
+    <p data-en="Five returning slimes and a whole new island for Slime Rancher 2.">Пять слаймов из первой части и целый остров для Slime Rancher 2.</p>
+    <div class="actions">
+      <a href="https://github.com/slitvin12/ClassicSlimes/releases/download/v1.4.0/ClassicSlimes-1.4.0-with-CottonForge-0.3.3.zip" class="btn download"><svg class="ico " aria-hidden="true"><use href="#i-download"/></svg><span data-en="Download v1.4.0">Скачать v1.4.0</span></a>
+      <a class="btn watch" href="media/classic-slimes-1.4.mp4" data-watch><svg class="ico " aria-hidden="true"><use href="#i-play"/></svg><span data-en="Trailer">Трейлер</span><span class="length">0:40</span></a>
+    </div>
+    <div class="subline"><span data-en="Free mod for Windows">Бесплатный мод для Windows</span> <b>•</b> <span data-en="Classic Island">Остров Классики</span></div>
+  </div>
+  <svg class="wave" viewBox="0 0 1440 78" preserveAspectRatio="none" aria-hidden="true"><path d="M0 27C180 80 402 5 654 34S1025 94 1440 11V78H0Z"/></svg>
+  <a href="#guide" aria-label="К Слаймопедии" data-label="Explore the Slimepedia" class="down"><svg class="ico " aria-hidden="true"><use href="#i-up"/></svg></a>
+</section>
+<section id="guide" class="cream">
+  <div class="wrap">
+    <div class="eyebrow"><svg class="ico " aria-hidden="true"><use href="#i-star"/></svg> <span data-en="Meet the slimes">Жители ранчо</span> <svg class="ico " aria-hidden="true"><use href="#i-star"/></svg></div>
+    <h2 data-en="Slimepedia">Слаймопедия</h2>
+    <div class="index" role="tablist" aria-label="Слаймы" data-label="Slimes">
+      <button type="button" role="tab" id="tab-glitch" data-slime="glitch" aria-selected="true" tabindex="0" aria-controls="profile" aria-label="Глючный" data-label="Glitch"><img src="media/icon-glitch.webp" alt="" width="90" height="90"></button>
+      <button type="button" role="tab" id="tab-quantum" data-slime="quantum" aria-selected="false" tabindex="-1" aria-controls="profile" aria-label="Квантовый" data-label="Quantum"><img src="media/icon-quantum.webp" alt="" width="90" height="90"></button>
+      <button type="button" role="tab" id="tab-mosaic" data-slime="mosaic" aria-selected="false" tabindex="-1" aria-controls="profile" aria-label="Мозаичный" data-label="Mosaic"><img src="media/icon-mosaic.webp" alt="" width="90" height="90"></button>
+      <button type="button" role="tab" id="tab-quicksilver" data-slime="quicksilver" aria-selected="false" tabindex="-1" aria-controls="profile" aria-label="Ртутный" data-label="Quicksilver"><img src="media/icon-quicksilver.webp" alt="" width="90" height="90"></button>
+      <button type="button" role="tab" id="tab-rad" data-slime="rad" aria-selected="false" tabindex="-1" aria-controls="profile" aria-label="Радиоактивный" data-label="Rad"><img src="media/icon-rad.webp" alt="" width="90" height="90"></button>
+    </div>
+    <div id="profile" role="tabpanel" aria-labelledby="tab-glitch" tabindex="0">
+      <div class="clip">
+        <video id="demo" width="832" height="468" muted playsinline loop preload="none" poster="media/glitch.webp" aria-label="Глючный слайм"></video>
+        <button type="button" id="toggle" aria-label="Воспроизвести"><svg class="ico " aria-hidden="true"><use href="#i-play"/></svg></button>
+      </div>
+      <div class="entry" aria-live="polite">
+        <h3 id="name">Глючный</h3>
+        <p id="tip">Приглядись к улыбке. Глючный слайм копирует соседей, но лицо его выдаёт. Поймай его вакпаком, чтобы получить награду.</p>
+        <div class="home"><svg class="ico " aria-hidden="true"><use href="#i-pin"/></svg><div><strong data-en="Where to find it on the island">Где искать на острове</strong><span id="habitat">Аномальное Ущелье Глитча</span></div></div>
+      </div>
+    </div>
+    <p class="extra" data-en="Cross Rad, Quantum and Mosaic slimes with other species to discover 63 largos. Three classic gordos are waiting in the wild.">Скрещивай радиоактивных, квантовых и мозаичных слаймов с другими видами, чтобы открыть 63 ларго. А в дикой природе тебя ждут три гордо.</p>
+    <noscript><p><a href="https://github.com/slitvin12/ClassicSlimes/blob/main/docs/MANUAL.md#что-добавлено">Все пять слаймов в руководстве</a></p></noscript>
+  </div>
+</section>
+<section id="trailer">
+  <div class="wrap showcase">
+    <div class="island-copy">
+      <div data-en="Update 1.4.0" class="eyebrow">Обновление 1.4.0</div>
+      <h2 data-en="Classic Island">Остров Классики</h2>
+      <p data-en="A portal by the Conservatory leads to quantum ruins, sparkling peaks and a Quicksilver racetrack. Step through in the trailer.">Портал у Оранжереи ведёт к квантовым руинам, сияющим вершинам и трассе ртутных слаймов. Загляни за портал в трейлере.</p>
+      <p data-en="Find the glowing arch on the cliff southwest of the Conservatory. Press E at both island nodes to reveal the map." class="notice">Ищи светящуюся арку на юго-западном утёсе у Оранжереи. На острове нажми E у двух узлов, чтобы открыть карту.</p>
+    </div>
+    <a href="media/classic-slimes-1.4.mp4" class="trailer-frame" data-watch aria-label="Смотреть трейлер v1.4.0" data-label="Play the v1.4.0 trailer">
+      <img src="media/portal.webp" width="1440" height="810" alt="" loading="lazy">
+      <span class="play"><svg class="ico " aria-hidden="true"><use href="#i-play"/></svg></span><span class="runtime">0:40</span>
+    </a>
+  </div>
+  <svg class="wave" viewBox="0 0 1440 78" preserveAspectRatio="none" aria-hidden="true"><path d="M0 27C180 80 402 5 654 34S1025 94 1440 11V78H0Z"/></svg>
+</section>
+<section id="install" class="cream">
+  <div class="wrap install-grid">
+    <div>
+      <div data-en="Slime Rancher 2 • Windows" class="eyebrow">Slime Rancher 2 • Windows</div>
+      <h2 data-en="Installation">Установка</h2>
+      <p data-en="Tested with Slime Rancher 2 v1.3.0. The bundle includes CottonForge 0.3.3.">Для Slime Rancher 2 версии 1.3.0. В архив уже входит CottonForge 0.3.3.</p>
+      <a href="https://github.com/slitvin12/ClassicSlimes/releases/download/v1.4.0/ClassicSlimes-1.4.0-with-CottonForge-0.3.3.zip" class="btn download"><svg class="ico " aria-hidden="true"><use href="#i-download"/></svg><span data-en="Download v1.4.0">Скачать v1.4.0</span></a>
+      <div class="more">ZIP • 27.9 MB <b>·</b> <a data-en="All releases" href="https://github.com/slitvin12/ClassicSlimes/releases">Все релизы</a></div>
+    </div>
+    <ol>
+      <li><strong data-en="Back up your saves">Сделай копию сохранений</strong> <p data-en="Copy your saves and the UserData\ClassicSlimes folder if it already exists.">Скопируй сохранения и папку UserData\ClassicSlimes, если она уже есть.</p></li>
+      <li><strong><span data-en="Install">Установи</span> <a href="https://github.com/LavaGang/MelonLoader/releases">MelonLoader 0.7+</a></strong>
+        <p><span data-en="Run the game once to create the">Запусти игру один раз, чтобы появилась папка</span> <code>Mods</code><span data-en=" folder, then close the game.">, затем закрой игру.</span></p>
+      </li>
+      <li><strong data-en="Unzip the bundle into Mods">Распакуй ZIP в папку Mods</strong>
+        <p><code>ClassicSlimes.dll</code> <span data-en="and">и</span> <code>CottonLibrary.dll</code> <span data-en="go directly into that folder. Keep just one copy of CottonLibrary.">должны лежать прямо в ней. Оставь только одну версию CottonLibrary.</span></p>
+      </li>
+      <li><strong data-en="Start Slime Rancher 2">Запусти Slime Rancher 2</strong>
+        <p data-en="The mod builds the largos on first launch. The main menu may take about 10 extra seconds to appear.">При первом запуске мод создаёт ларго. Главное меню может появиться примерно на 10 секунд позже.</p>
+      </li>
+    </ol>
+  </div>
+  <div class="wrap faq">
+    <h2 data-en="Frequently asked questions">Частые вопросы</h2>
+    <details><summary data-en="Do I need the first game?">Нужна ли первая часть?</summary><p data-en="No. You only need Slime Rancher 2, MelonLoader and the two files in the bundle.">Нет. Достаточно Slime Rancher 2, MelonLoader и двух файлов из архива.</p></details>
+    <details><summary data-en="Can I play with friends?">Можно играть вместе?</summary><p data-en="Co-op is supported through Lycoreia 2.0 and 2.1.0-rc4. Each player needs Classic Slimes installed.">Мод поддерживает кооператив через Lycoreia 2.0 и 2.1.0-rc4. Установите Classic Slimes у каждого игрока.</p></details>
+    <details><summary data-en="How do I check my installation?">Как проверить установку?</summary><p><span data-en="Look in">В файле</span> <code>MelonLoader\Latest.log</code> <span data-en="for">найди строки</span> <code>CottonForge 0.3.3</code> <span data-en="and">и</span> <code>Classic Slimes v1.4.0</code>.</p></details>
+    <details><summary data-en="What happens if I uninstall the mod?">Что будет при удалении мода?</summary><p data-en="Saving without the mod removes its slimes, largos, plorts and food. Close the game and back up your saves before removing ClassicSlimes.dll.">После первого сохранения без мода его слаймы, ларго, плорты и еда пропадут. Закрой игру и сделай резервную копию, прежде чем убрать ClassicSlimes.dll.</p></details>
+    <div class="help-links">
+      <a href="https://github.com/slitvin12/ClassicSlimes/blob/main/docs/MANUAL.md"><span data-en="Full guide (RU)">Полное руководство</span> <svg class="ico " aria-hidden="true"><use href="#i-link"/></svg></a>
+      <a href="https://github.com/slitvin12/ClassicSlimes/issues"><span data-en="Report an issue">Сообщить об ошибке</span> <svg class="ico " aria-hidden="true"><use href="#i-link"/></svg></a>
+    </div>
+  </div>
+</section>
+</main>
+<footer>
+  <div class="wrap">
+    <a class="creator" href="https://github.com/slitvin12"><img width="48" height="48" src="media/icon-quantum.webp" alt="">slitvin12</a>
+    <p data-en="An unofficial fan mod. Slime Rancher and its characters © Monomi Park.">Неофициальный фанатский мод. Slime Rancher и персонажи © Monomi Park.</p>
+    <a class="top" href="#home" aria-label="Наверх" data-label="Back to top"><svg class="ico " aria-hidden="true"><use href="#i-up"/></svg></a>
+  </div>
+</footer>
+<dialog id="cinema" aria-labelledby="movie-title">
+  <div class="movie-bar"><h2 id="movie-title" data-en="Classic Slimes • v1.4.0">Classic Slimes • v1.4.0</h2><button type="button" aria-label="Закрыть" data-label="Close" id="close" autofocus><svg class="ico " aria-hidden="true"><use href="#i-close"/></svg></button></div>
+  <video id="film" width="1280" height="720" controls playsinline preload="none" poster="media/friends.webp" aria-labelledby="movie-title">
+    <track kind="captions" label="Русский" srclang="ru" src="media/trailer-ru.vtt">
+    <track kind="captions" label="English" srclang="en" src="media/trailer-en.vtt">
+  </video>
+  <div class="movie-info"><span data-en="Classic Island • Update trailer">Остров Классики • Трейлер обновления</span><a href="media/classic-slimes-1.4.mp4" data-en="Open MP4">Открыть MP4</a></div>
+</dialog>
+</body>
+</html>
