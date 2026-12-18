@@ -63,6 +63,16 @@ namespace ClassicSlimes
                 || (rtiles != null && m == rtiles) || (rsmooth != null && m == rsmooth);
         }
 
+        static void SetSlot0(Renderer r, Material want)
+        {
+            var mats = r.sharedMaterials;
+            if (mats == null || mats.Length == 0 || mats[0] == want) return;
+            var arr = new Material[mats.Length];
+            arr[0] = want;
+            for (int i = 1; i < mats.Length; i++) arr[i] = mats[i];
+            r.sharedMaterials = Gc.Array(arr);
+        }
+
         /// <summary>Puts the wanted body (smooth under the facets, else the tiles) on a plain Mosaic body renderer.</summary>
         internal static Material SwapBody(Renderer r, Material m)
         {
@@ -72,10 +82,7 @@ namespace ClassicSlimes
                 ? (On && Body == "smooth" ? GordoFacets.RadiantSmooth() : GordoFacets.RadiantTiles)
                 : (On && Body == "smooth" ? GordoFacets.Smooth() : GordoFacets.Tiles);
             if (want == null || want == m) return m;
-            var mats = r.sharedMaterials;
-            if (mats == null || mats.Length == 0) return m;
-            mats[0] = want;
-            r.sharedMaterials = mats;
+            SetSlot0(r, want);
             return want;
         }
 
@@ -90,10 +97,7 @@ namespace ClassicSlimes
             var tile = TileOriginals.TryGetValue(m.Pointer, out var t) && t != null ? t : m;
             var want = On && Largos && Body == "smooth" ? SmoothCopy(tile) : tile;
             if (want == null || want == m) return m;
-            var mats = r.sharedMaterials;
-            if (mats == null || mats.Length == 0) return m;
-            mats[0] = want;
-            r.sharedMaterials = mats;
+            SetSlot0(r, want);
             return want;
         }
 
@@ -109,8 +113,7 @@ namespace ClassicSlimes
             else if (GordoFacets.SmoothMat != null && m == GordoFacets.SmoothMat) orig = GordoFacets.Tiles;
             else if (TileOriginals.TryGetValue(m.Pointer, out var t) && t != null) orig = t;
             if (orig == null || orig == m) return;
-            mats[0] = orig;
-            r.sharedMaterials = mats;
+            SetSlot0(r, orig);
         }
 
         static readonly Dictionary<IntPtr, Material> SmoothCopies = new(), TileOriginals = new();
@@ -118,23 +121,41 @@ namespace ClassicSlimes
 
         static void PruneDeadMaterialCaches()
         {
+            var deadCopies = new List<IntPtr>();
+            foreach (var kv in SmoothCopies) if (!U.Alive(kv.Value)) deadCopies.Add(kv.Key);
+            foreach (var k in deadCopies) SmoothCopies.Remove(k);
             var dead = new List<IntPtr>();
-            foreach (var kv in SmoothCopies) if (kv.Value == null) dead.Add(kv.Key);
-            foreach (var k in dead) SmoothCopies.Remove(k);
-            dead.Clear();
-            foreach (var kv in TileOriginals) if (kv.Value == null) dead.Add(kv.Key);
+            foreach (var kv in TileOriginals) if (!U.Alive(kv.Value)) dead.Add(kv.Key);
             foreach (var k in dead) TileOriginals.Remove(k);
             var deadNames = new List<string>();
-            foreach (var kv in SmoothByName) if (kv.Value == null) deadNames.Add(kv.Key);
+            foreach (var kv in SmoothByName) if (!U.Alive(kv.Value)) deadNames.Add(kv.Key);
             foreach (var k in deadNames) SmoothByName.Remove(k);
         }
 
         static string BaseMatName(string n)
         {
             if (string.IsNullOrEmpty(n)) return "";
-            const string suffix = " (Instance)";
-            while (n.EndsWith(suffix, StringComparison.Ordinal)) n = n.Substring(0, n.Length - suffix.Length);
-            return n;
+            const string inst = " (Instance)";
+            const string cln = "(Clone)";
+            bool changed = true;
+            while (changed)
+            {
+                changed = false;
+                if (n.EndsWith(inst, StringComparison.Ordinal)) { n = n.Substring(0, n.Length - inst.Length); changed = true; }
+                else if (n.EndsWith(cln, StringComparison.Ordinal)) { n = n.Substring(0, n.Length - cln.Length); changed = true; }
+            }
+            return n.TrimEnd();
+        }
+
+        static Material FindPermanentTile(string baseName, Material fallback)
+        {
+            if (!string.IsNullOrEmpty(baseName))
+            {
+                foreach (var made in Mat.Made)
+                    if (U.Alive(made) && string.Equals(made.name, baseName, StringComparison.Ordinal))
+                        return made;
+            }
+            return fallback;
         }
 
         /// <summary>
@@ -145,14 +166,15 @@ namespace ClassicSlimes
         /// </summary>
         static Material SmoothCopy(Material tile)
         {
-            if (tile == null) return null;
-            if (SmoothCopies.TryGetValue(tile.Pointer, out var s) && s != null) return s;
-            if (SmoothCopies.Count > 128) PruneDeadMaterialCaches();
-            bool isInstanceClone = !Mat.IsMade(tile) && (tile.name ?? "").EndsWith(" (Instance)", StringComparison.Ordinal);
-            string baseName = BaseMatName(tile.name);
-            if (isInstanceClone && !string.IsNullOrEmpty(baseName) && SmoothByName.TryGetValue(baseName, out var shared) && shared != null)
+            if (!U.Alive(tile)) return null;
+            bool isPermanent = Mat.IsMade(tile);
+            if (isPermanent && SmoothCopies.TryGetValue(tile.Pointer, out var s) && U.Alive(s)) return s;
+            string rawName = tile.name ?? "";
+            string baseName = BaseMatName(rawName);
+            bool isRuntimeClone = !isPermanent || rawName.EndsWith(" (Instance)", StringComparison.Ordinal) || rawName.EndsWith("(Clone)", StringComparison.Ordinal);
+            if (isRuntimeClone && !string.IsNullOrEmpty(baseName) && SmoothByName.TryGetValue(baseName, out var shared) && U.Alive(shared))
             {
-                SmoothCopies[tile.Pointer] = shared;
+                if (isPermanent) SmoothCopies[tile.Pointer] = shared;
                 return shared;
             }
             s = tile;
@@ -174,11 +196,12 @@ namespace ClassicSlimes
                         s.Flt("_EnableRadiantEffect", 0f); s.Flt("_ToggleRadiantEffect", 0f); s.Flt("_ForceRadiantEffect", 0f);
                     }
                     Mat.Track(s);
-                    TileOriginals[s.Pointer] = tile;
+                    // Prefer the permanent base material for TileOriginals so despawning a runtime clone never breaks RestoreTiles
+                    TileOriginals[s.Pointer] = isRuntimeClone ? FindPermanentTile(baseName, tile) : tile;
                     if (!string.IsNullOrEmpty(baseName)) SmoothByName[baseName] = s;
                 }
             }
-            SmoothCopies[tile.Pointer] = s;
+            if (isPermanent) SmoothCopies[tile.Pointer] = s;
             return s;
         }
 

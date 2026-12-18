@@ -29,6 +29,8 @@ namespace ClassicSlimes
 
         static readonly HashSet<IntPtr> Swapped = new();
 
+        internal static void ClearSession() => Swapped.Clear();
+
         /// <summary>Body renderer of a slime: first material = the type's body material (Visuals.Mats[def]) or a swapped one.</summary>
         public static SkinnedMeshRenderer Body(GameObject go, string def)
         {
@@ -71,8 +73,11 @@ namespace ClassicSlimes
                 var r = Body(go, def);
                 if (r == null) continue;
                 var mats = r.sharedMaterials;
-                mats[0] = bm ?? orig;
-                r.sharedMaterials = mats;
+                if (mats == null || mats.Length == 0) continue;
+                var arr = new Material[mats.Length];
+                arr[0] = bm ?? orig;
+                for (int i = 1; i < mats.Length; i++) arr[i] = mats[i];
+                r.sharedMaterials = Gc.Array(arr);
                 if (bm != null) Swapped.Add(r.Pointer); else Swapped.Remove(r.Pointer);
                 n++;
             }
@@ -133,8 +138,19 @@ namespace ClassicSlimes
             int n = 0, sq = 0;
             foreach (var go in AllOf(def))
             {
+                var swClean = go.GetComponentInChildren<SquashWobbleViaShader>();
                 foreach (var t in go.GetComponentsInChildren<Transform>(true))
-                    if (t != null && t.name == "DevShell") Object.Destroy(t.gameObject);
+                {
+                    if (t != null && t.name == "DevShell")
+                    {
+                        if (swClean != null && swClean.renderers != null)
+                        {
+                            var oldSmr = t.GetComponent<SkinnedMeshRenderer>();
+                            if (oldSmr != null) try { swClean.renderers.Remove(oldSmr); } catch { }
+                        }
+                        Object.Destroy(t.gameObject);
+                    }
+                }
                 if (sm == null) continue;
                 var body = Body(go, def);
                 if (body == null || body.sharedMesh == null) continue;
@@ -148,7 +164,7 @@ namespace ClassicSlimes
                 smr.sharedMesh = Inflated(body.sharedMesh, inflate, facets);
                 smr.rootBone = body.rootBone;
                 smr.bones = body.bones;
-                smr.sharedMaterials = new Il2CppReferenceArray<Material>(new[] { sm });
+                smr.sharedMaterials = Gc.Array(new[] { sm });
                 smr.shadowCastingMode = ShadowCastingMode.Off;
                 smr.localBounds = body.localBounds;
                 smr.updateWhenOffscreen = true;
@@ -204,7 +220,11 @@ namespace ClassicSlimes
         public static float Dome = 0.34f;
         static Mesh _mesh;
         public static Mesh Mesh => _mesh != null ? _mesh : (_mesh = Build());
-        public static void Dirty() => _mesh = null;
+        public static void Dirty()
+        {
+            if (_mesh != null) { try { Object.Destroy(_mesh); } catch { } }
+            _mesh = null;
+        }
         public static bool Clockwise = true;
         public static string Info => $"r {R0}-{R1} turns {Turns} tube {Tube} z {Z} y {Y} cup {Cup} start {StartDeg} cw {Clockwise} dome {Dome}";
         static Vector3 DomeCentre => new(0f, Y, Z - Dome);

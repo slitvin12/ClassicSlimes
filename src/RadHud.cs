@@ -152,7 +152,7 @@ namespace ClassicSlimes
             _lastRecoverTime = -1f;
             _recoverAccum = 0f;
             if (_geiger != null) Snd.SetPlaying(_geiger, false);
-            if (!clearRads) return;
+            if (!clearRads) { _prevRads = -1f; return; }
             try
             {
                 var sc = SceneContext.Instance;
@@ -188,6 +188,12 @@ namespace ClassicSlimes
             ResetExposure(true);
         }
 
+        internal static void NotifyExternalWarp(Vector3 newPos)
+        {
+            _lastPlayerPos = newPos;
+            _hasLastPlayerPos = true;
+        }
+
         public static void AudioTick()
         {
             try
@@ -202,7 +208,7 @@ namespace ClassicSlimes
                     if (sgPtr != IntPtr.Zero)
                     {
                         if (_lastSceneGroupPtr != IntPtr.Zero && sgPtr != _lastSceneGroupPtr)
-                            OnPortalOrSceneChange();
+                            ResetExposure(false);
                         _lastSceneGroupPtr = sgPtr;
                     }
                     if (loading)
@@ -210,7 +216,7 @@ namespace ClassicSlimes
                         if (!_wasSceneLoading)
                         {
                             _wasSceneLoading = true;
-                            OnPortalOrSceneChange();
+                            ResetExposure(false);
                         }
                         if (_geiger != null) Snd.SetPlaying(_geiger, false);
                         HideMeter();
@@ -218,8 +224,11 @@ namespace ClassicSlimes
                     }
                     if (_wasSceneLoading)
                     {
+                        // Preserve PlayerV12.Radiation loaded from the save: only reset exposure timers & Geiger audio
                         _wasSceneLoading = false;
-                        OnPortalOrSceneChange();
+                        _hasLastPlayerPos = false;
+                        if (!_wasDead) _suppressUntil = 0f;
+                        ResetExposure(false);
                     }
                 }
             }
@@ -239,6 +248,7 @@ namespace ClassicSlimes
                     _deathHandler = null;
                     _hasLastPlayerPos = false;
                     _wasDead = false;
+                    _suppressUntil = 0f;
                     _lastPlayerPtr = IntPtr.Zero;
                 }
                 return;
@@ -261,6 +271,11 @@ namespace ClassicSlimes
                 if ((pPos - _lastPlayerPos).sqrMagnitude > 20f * 20f)
                     ResetExposure(true);
                 _lastPlayerPos = pPos;
+            }
+            else
+            {
+                _lastPlayerPos = pPos;
+                _hasLastPlayerPos = true;
             }
 
             // Zero-Harmony death/knockout & respawn polling (avoids colliding with Lycoreia/ICF-folded methods)
@@ -337,6 +352,17 @@ namespace ClassicSlimes
         {
             if (Time.unscaledTime < _next) return;
             _next = Time.unscaledTime + 0.1f;
+            try
+            {
+                var sys = SystemContext.Instance;
+                var sl = U.Alive(sys) ? sys.SceneLoader : null;
+                if (_wasSceneLoading || (U.Alive(sl) && (sl.IsSceneLoadInProgress || sl.IsCurrentSceneGroupMainMenu())))
+                {
+                    HideMeter();
+                    return;
+                }
+            }
+            catch { }
             var sc = SceneContext.Instance;
             var ps = sc != null ? sc.PlayerState : null;
             if (ps == null) { HideMeter(); return; }

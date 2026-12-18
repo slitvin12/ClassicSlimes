@@ -144,13 +144,10 @@ namespace ClassicSlimes
 
                 // Radiant Slimepedia & collection unlock for nozzle-held pure & largo Radiants
                 var sr = go.GetComponent<SlimeRadiant>();
-                SlimeAppearance app = null;
-                if (!isRadiantAppearance)
-                {
-                    var appComp = go.GetComponent<SlimeAppearanceApplicator>();
-                    app = appComp != null ? appComp.Appearance : null;
-                    if (app != null && RadiantLooks.IsRadiantAppearance(app)) isRadiantAppearance = true;
-                }
+                var appComp = go.GetComponent<SlimeAppearanceApplicator>();
+                SlimeAppearance app = U.Alive(appComp) ? appComp.Appearance : null;
+                if (!isRadiantAppearance && U.Alive(app) && RadiantLooks.IsRadiantAppearance(app))
+                    isRadiantAppearance = true;
                 bool isRad = isRadiantAppearance || (sr != null && sr.IsRadiant);
                 if (!isRad) return true;
 
@@ -160,12 +157,7 @@ namespace ClassicSlimes
                     if (!def.IsLargo) radiantBase = def;
                     else
                     {
-                        if (app == null)
-                        {
-                            var appComp = go.GetComponent<SlimeAppearanceApplicator>();
-                            app = appComp != null ? appComp.Appearance : null;
-                        }
-                        string appName = app != null ? (app.name ?? "") : "";
+                        string appName = U.Alive(app) ? (app.name ?? "") : "";
                         var bases = def.BaseSlimes;
                         if (bases != null)
                         {
@@ -185,7 +177,11 @@ namespace ClassicSlimes
 
                 if (sr != null && !sr.IsRadiant)
                 {
-                    try { sr.SetRadiant(radiantBase); } catch { }
+                    // Never permanently stamp RadiantBaseType onto a slime wearing a GlitchSlime disguise
+                    if (!U.Alive(app) || !GlitchSlime.IsDisguiseAppearance(app))
+                    {
+                        try { sr.SetRadiant(radiantBase); } catch { }
+                    }
                 }
 
                 var rsd = sc.RadiantSlimeDirector;
@@ -195,12 +191,12 @@ namespace ClassicSlimes
                     {
                         try { rsd.CollectAndRegister(ident); } catch { }
                     }
-                    if (sr == null || !sr.IsCollected)
+                    if (sr != null && !sr.IsCollected)
                     {
                         double nowWorld = 0.0;
                         try { if (sc.TimeDirector != null) nowWorld = sc.TimeDirector.WorldTime(); } catch { }
                         try { rsd.RegisterNewRadiantAsCollected(radiantBase, nowWorld); } catch { }
-                        if (sr != null) try { sr.IsCollected = true; } catch { }
+                        try { sr.IsCollected = true; } catch { }
                     }
                     try { rsd.UnlockRadiantPediaEntry(radiantBase); } catch { }
                 }
@@ -226,6 +222,7 @@ namespace ClassicSlimes
             catch (Exception e)
             {
                 if (Diag.Enabled) ClassicSlimesMod.Log.Warning("TryUnlockPediaOnVacHold: " + e.Message);
+                return false;
             }
             return true;
         }
@@ -267,6 +264,7 @@ namespace ClassicSlimes
         public bool NoExpand;
 
         IntPtr _absorberPlayerPtr;
+        bool _started;
         float BaseAuraScale => _isGordo ? GordoAuraScale : AuraScale;
 
         internal static void ClearSession()
@@ -274,6 +272,11 @@ namespace ClassicSlimes
             All.Clear();
             _radSpeaker = null;
             _radSpeakerFrame = -1;
+        }
+
+        void OnEnable()
+        {
+            if (!All.Contains(this)) All.Add(this);
         }
 
         void OnDisable()
@@ -289,7 +292,7 @@ namespace ClassicSlimes
 
         void OnDestroy()
         {
-            All.Remove(this);
+            All.RemoveAll(r => !U.Alive(r) || r == this);
             if (_radSpeaker == this) _radSpeaker = null;
             Snd.SetPlaying(_loop, false);
             Gfx.SetEmitting(_motes, false);
@@ -329,8 +332,8 @@ namespace ClassicSlimes
                     for (int i = All.Count - 1; i >= 0; i--)
                     {
                         var r = All[i];
-                        if (r == null) { All.RemoveAt(i); continue; }
-                        if (!r.isActiveAndEnabled || r._factor <= 0.02f || (r._vac != null && r._vac.IsHeld())) continue;
+                        if (!U.Alive(r)) { All.RemoveAt(i); continue; }
+                        if (!r._started || r._loop == null || !r.isActiveAndEnabled || r._factor <= 0.02f || (r._vac != null && r._vac.IsHeld())) continue;
                         var ge = r._gordo;
                         if (ge != null && (ge.HasPopped() || ge.GetEatenCount() == GordoEat.ALREADY_BURST_FLAG)) continue;
                         float maxRange = r._isGordo ? 36f : (r._isLargo ? 28f : 24f);
@@ -368,8 +371,14 @@ namespace ClassicSlimes
         {
             foreach (var r in All)
             {
-                if (r == null) continue;
+                if (!U.Alive(r) || !r._started) continue;
                 r.BuildAuraVisuals();
+                if (!r.isActiveAndEnabled)
+                {
+                    if (r._aura != null) r._aura.SetActive(false);
+                    if (r._core != null) r._core.SetActive(false);
+                    Gfx.SetEmitting(r._motes, false);
+                }
             }
         }
 
@@ -491,11 +500,12 @@ namespace ClassicSlimes
             _radiantDome = WantsRadiantDome();
             BuildAuraVisuals();
             _phase = U.Rand(0f, 10f);
-            All.Add(this);
+            if (!All.Contains(this)) All.Add(this);
             _loop = Snd.Loop(gameObject, Snd.RadAura);
             _nextExpand = Time.time + Delay();
             if (_gordo != null && (_gordo.HasPopped() || _gordo.GetEatenCount() == GordoEat.ALREADY_BURST_FLAG))
                 OnGordoBurst();
+            _started = true;
         }
 
         static int _rippleFrame = -1;
@@ -658,7 +668,11 @@ namespace ClassicSlimes
 
         bool _everBound, _vacUnlocked;
 
-        void OnEnable() { _born = Time.time; }
+        void OnEnable()
+        {
+            _born = Time.time;
+            try { FlushPendingWallRestores(); } catch { }
+        }
 
         void LateUpdate()
         {
@@ -889,11 +903,11 @@ namespace ClassicSlimes
                     if (i >= mats.Length) continue;
                     if (off)
                     {
-                        if (_holoMat != null) mats[i] = _holoMat;
+                        if (_holoMat != null) Gc.Set(mats, i, _holoMat);
                     }
                     else if (mats[i] == _holoMat && s.Orig[i] != null)
                     {
-                        mats[i] = s.Orig[i];
+                        Gc.Set(mats, i, s.Orig[i]);
                     }
                 }
                 s.R.sharedMaterials = mats;
@@ -964,7 +978,13 @@ namespace ClassicSlimes
         public void RemoveSpiral() { if (_spiral != null) Object.Destroy(_spiral); _spiral = null; }
         public bool RebuildSpiral(Material mat) => MakeSpiral(mat, true);
         public void ReplaceSpiral() { _spiralPlaced = false; PlaceSpiral(); }
-        public string SpiralInfo() => _spiral == null ? "no spiral" : $"spiral at {_spiral.transform.localPosition} scale {_spiral.transform.localScale.x:0.00} body {U.RootBounds(transform, _spiralBody).center} h {U.RootBounds(transform, _spiralBody).size.y:0.00}";
+        public string SpiralInfo()
+        {
+            if (_spiral == null) return "no spiral";
+            if (_spiralBody == null) return $"spiral at {_spiral.transform.localPosition} scale {_spiral.transform.localScale.x:0.00} body <null>";
+            var rb = U.RootBounds(transform, _spiralBody);
+            return $"spiral at {_spiral.transform.localPosition} scale {_spiral.transform.localScale.x:0.00} body {rb.center} h {rb.size.y:0.00}";
+        }
 
         void EndPhase()
         {
@@ -995,9 +1015,43 @@ namespace ClassicSlimes
         static readonly HashSet<IntPtr> WallSet = new();
         static float _wallsAt = -999f;
         readonly List<Collider> _ignored = new();
+        readonly List<IntPtr> _ignoredPtrs = new();
         readonly HashSet<IntPtr> _ignoredSet = new();
+        readonly Dictionary<IntPtr, Collider> _pendingRestore = new();
         Collider[] _cols;
         float _nextWallCheck;
+
+        static bool CanToggleCollision(Collider a, Collider b) =>
+            U.Alive(a) && U.Alive(b)
+            && a.enabled && b.enabled && a.gameObject.activeInHierarchy && b.gameObject.activeInHierarchy;
+
+        void FlushPendingWallRestores()
+        {
+            if (_pendingRestore.Count == 0) return;
+            RefreshOwnColliders();
+            if (_cols == null || _cols.Length == 0) return;
+            var keys = new List<IntPtr>(_pendingRestore.Keys);
+            for (int i = 0; i < keys.Count; i++)
+            {
+                IntPtr k = keys[i];
+                if (!_pendingRestore.TryGetValue(k, out var w) || !U.Alive(w))
+                {
+                    _pendingRestore.Remove(k);
+                    continue;
+                }
+                if (!w.enabled || !w.gameObject.activeInHierarchy) continue;
+                bool anyLive = false;
+                bool allRestored = true;
+                foreach (var c in _cols)
+                {
+                    if (!U.Alive(c)) continue;
+                    anyLive = true;
+                    if (CanToggleCollision(c, w)) Physics.IgnoreCollision(c, w, false);
+                    else allRestored = false;
+                }
+                if (!anyLive || allRestored) _pendingRestore.Remove(k);
+            }
+        }
         Vector3 _lastClear;     // last spot where it was not inside a corral wall
         bool _hasClear;
         // corral walls around the slime with their bounds, cached: its ghosts test them every few frames
@@ -1143,18 +1197,37 @@ namespace ClassicSlimes
             for (int i = _ignored.Count - 1; i >= 0; i--)
             {
                 var w = _ignored[i];
-                if (w == null || !w.enabled || !w.gameObject.activeInHierarchy)
+                IntPtr wp = i < _ignoredPtrs.Count ? _ignoredPtrs[i] : IntPtr.Zero;
+                if (!U.Alive(w))
                 {
-                    if (w != null) _ignoredSet.Remove(w.Pointer);
+                    if (wp != IntPtr.Zero) _ignoredSet.Remove(wp);
                     _ignored.RemoveAt(i);
+                    if (i < _ignoredPtrs.Count) _ignoredPtrs.RemoveAt(i);
+                    continue;
+                }
+                if (!w.enabled || !w.gameObject.activeInHierarchy)
+                {
+                    // Defer Physics.IgnoreCollision(..., false) until both colliders are active again
+                    _pendingRestore[w.Pointer] = w;
+                    _ignoredSet.Remove(wp);
+                    _ignored.RemoveAt(i);
+                    if (i < _ignoredPtrs.Count) _ignoredPtrs.RemoveAt(i);
                     continue;
                 }
                 if (w.bounds.SqrDistance(pos) > 625f) // > 25 m away: restore collision & stop tracking
                 {
+                    bool restoredAll = true;
                     if (_cols != null)
-                        foreach (var c in _cols) if (c != null) Physics.IgnoreCollision(c, w, false);
-                    _ignoredSet.Remove(w.Pointer);
+                        foreach (var c in _cols)
+                        {
+                            if (!U.Alive(c)) continue;
+                            if (CanToggleCollision(c, w)) Physics.IgnoreCollision(c, w, false);
+                            else restoredAll = false;
+                        }
+                    if (!restoredAll) _pendingRestore[w.Pointer] = w;
+                    _ignoredSet.Remove(wp);
                     _ignored.RemoveAt(i);
+                    if (i < _ignoredPtrs.Count) _ignoredPtrs.RemoveAt(i);
                 }
             }
             if (_ignored.Count == 0 && _ignoredSet.Count > 0) _ignoredSet.Clear();
@@ -1164,6 +1237,7 @@ namespace ClassicSlimes
         {
             if (Time.time < _nextWallCheck) return;
             _nextWallCheck = Time.time + 0.3f;
+            if (_pendingRestore.Count > 0) FlushPendingWallRestores();
             var pos = transform.position;
             if (!QuicksilverGlideHelpers.IsFinite(pos)) return;
             // Classic Island has no corrals: never phase walls on the island and always restore any carried ignores
@@ -1182,10 +1256,18 @@ namespace ClassicSlimes
                 RefreshOwnColliders();
                 foreach (var w in Walls)
                 {
-                    if (w == null || !w.enabled || !w.gameObject.activeInHierarchy || _ignoredSet.Contains(w.Pointer)) continue;
+                    if (!U.Alive(w) || !w.enabled || !w.gameObject.activeInHierarchy || _ignoredSet.Contains(w.Pointer)) continue;
                     if (w.bounds.SqrDistance(pos) > 400f) continue;
-                    foreach (var c in _cols) if (c != null) Physics.IgnoreCollision(c, w, true);
-                    _ignored.Add(w); _ignoredSet.Add(w.Pointer);
+                    bool applied = false;
+                    foreach (var c in _cols)
+                    {
+                        if (!CanToggleCollision(c, w)) continue;
+                        Physics.IgnoreCollision(c, w, true);
+                        applied = true;
+                    }
+                    if (!applied) continue;
+                    _pendingRestore.Remove(w.Pointer);
+                    _ignored.Add(w); _ignoredPtrs.Add(w.Pointer); _ignoredSet.Add(w.Pointer);
                 }
                 bool inside = _ignored.Count > 0 && FindIgnoredWall() != null;
                 if (!inside) { _lastClear = pos; _hasClear = true; }
@@ -1214,7 +1296,8 @@ namespace ClassicSlimes
             else if (hitWall != null)
             {
                 // Fallback when _lastClear is stale/far: step horizontally out of the overlapping corral wall onto solid ground
-                var closest = hitWall.ClosestPoint(pos);
+                var mc = hitWall.TryCast<MeshCollider>();
+                var closest = (mc == null || mc.convex) ? hitWall.ClosestPoint(pos) : hitWall.bounds.center;
                 var away = pos - closest;
                 away.y = 0f;
                 if (away.sqrMagnitude < 1e-4f) away = pos - hitWall.bounds.center;
@@ -1238,10 +1321,24 @@ namespace ClassicSlimes
 
         void RestoreWalls()
         {
-            if (_cols != null)
-                foreach (var w in _ignored)
-                    if (w != null) foreach (var c in _cols) if (c != null) Physics.IgnoreCollision(c, w, false);
-            _ignored.Clear(); _ignoredSet.Clear();
+            foreach (var w in _ignored)
+            {
+                if (!U.Alive(w)) continue;
+                bool restoredAll = false;
+                if (_cols != null && _cols.Length > 0 && w.enabled && w.gameObject.activeInHierarchy)
+                {
+                    restoredAll = true;
+                    foreach (var c in _cols)
+                    {
+                        if (!U.Alive(c)) continue;
+                        if (CanToggleCollision(c, w)) Physics.IgnoreCollision(c, w, false);
+                        else restoredAll = false;
+                    }
+                }
+                if (!restoredAll)
+                    _pendingRestore[w.Pointer] = w;
+            }
+            _ignored.Clear(); _ignoredPtrs.Clear(); _ignoredSet.Clear();
         }
 
         public void SpawnGhost(Vector3 p)
@@ -1317,6 +1414,10 @@ namespace ClassicSlimes
             foreach (var g in _ghosts) if (g != null) g.Pop(false);
             _ghosts.Clear();
             try { RestoreWalls(); } catch { }
+            _pendingRestore.Clear();
+            _nearWalls.Clear();
+            _nearMin.Clear();
+            _nearMax.Clear();
             if (_holoMat != null) Object.Destroy(_holoMat);
         }
     }
@@ -1493,7 +1594,7 @@ namespace ClassicSlimes
             _calm = GetComponent<CalmedByWaterSpray>();
             _rb = GetComponent<Rigidbody>();
             try { var eat = GetComponent<SlimeEat>(); _isLargo = (eat != null && eat.SlimeDefinition != null && eat.SlimeDefinition.IsLargo) || transform.lossyScale.x > 1.35f; } catch { }
-            All.Add(this);
+            if (!All.Contains(this)) All.Add(this);
             _loop = Snd.Loop(gameObject, Snd.MosaicAura);
             _lastRadiant = IsRadiant;
             // SR1 look: white four-point stars twinkling on the glass + occasional glint flares (opal/cyan-pink on Radiant)
@@ -1641,7 +1742,11 @@ namespace ClassicSlimes
         bool _jellyTried, _everBound;
         [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp] public JellyRig Jelly => _jelly;
 
-        void OnEnable() { _born = Time.time; }
+        void OnEnable()
+        {
+            _born = Time.time;
+            if (!All.Contains(this)) All.Add(this);
+        }
 
         void LateUpdate()
         {
@@ -1649,7 +1754,11 @@ namespace ClassicSlimes
             {
                 if (!_everBound && Time.time - _born < 0.3f) return;
                 _everBound = true;
-                try { (_glass ??= new ElasticGlassRig(transform)).Sync(); }
+                try
+                {
+                    if (_glass == null || _glass.Disposed) _glass = new ElasticGlassRig(transform);
+                    _glass.Sync();
+                }
                 catch (Exception e) { ClassicSlimesMod.Log.Warning("Mosaic glass bind: " + e.Message); }
                 return;
             }
@@ -1686,6 +1795,7 @@ namespace ClassicSlimes
             foreach (var r in GetComponentsInChildren<Renderer>(true)) SlimeFacets.RestoreTiles(r);
             _jelly.Restore();
             _jellyTried = false;
+            if (_mosaicSpeaker == this) _mosaicSpeaker = null;
             Snd.SetPlaying(_loop, false);
             Gfx.SetEmitting(_stars, false);
             Flares(false);
@@ -1695,7 +1805,7 @@ namespace ClassicSlimes
 
         void OnDestroy()
         {
-            All.Remove(this);
+            All.RemoveAll(m => !U.Alive(m) || m == this);
             if (_mosaicSpeaker == this) _mosaicSpeaker = null;
             Snd.SetPlaying(_loop, false);
             Gfx.SetEmitting(_stars, false);
@@ -1737,7 +1847,8 @@ namespace ClassicSlimes
         double _stateEnd;
         float _phase, _spin, _expireAt;
         bool _ended;
-        GameObject _fx, _core;
+        GameObject _core;
+        Billboard _coreBb;
 
         void Start()
         {
@@ -1748,12 +1859,13 @@ namespace ClassicSlimes
             var td = sc != null ? sc.TimeDirector : null;
             _stateEnd = td != null ? td.HoursFromNow(1f * U.Rand(0.8f, 1.2f)) : 0d;      // SR1: suspended for ~1 game hour
             _core = transform.childCount > 0 ? transform.GetChild(0).gameObject : null;
+            _coreBb = _core != null ? _core.GetComponent<Billboard>() : null;
         }
 
         void Update()
         {
             if (_ended) return;
-            if (Owner == null || !Owner.isActiveAndEnabled
+            if (!U.Alive(Owner) || !Owner.isActiveAndEnabled
                 || Time.time >= _expireAt
                 || (Owner.transform.position - transform.position).sqrMagnitude > 60f * 60f)
             {
@@ -1770,8 +1882,7 @@ namespace ClassicSlimes
             float t = Time.time + _phase;
             float spinSpeed = _state == State.Suspended ? 40f : 160f;
             _spin += dt * spinSpeed;
-            var bb = _core != null ? _core.GetComponent<Billboard>() : null;
-            if (bb != null) bb.Spin = spinSpeed;
+            if (_coreBb != null) _coreBb.Spin = spinSpeed;
             float pulse = _state == State.Suspended ? 1f + Mathf.Sin(t * 2f) * 0.12f : 1.25f + Mathf.Sin(t * 9f) * 0.25f;
             if (_core != null) _core.transform.localScale = Vector3.one * 1.1f * pulse;
 
@@ -1806,21 +1917,32 @@ namespace ClassicSlimes
         {
             if (_ended) return;
             _ended = true;
-            var p = transform.position;
-            Fx.Play("FX FireSlimeDeath", p);
-            Snd.PlayThrottled(Snd.GlintBlast, p, "glintBlast", 2.5f);
-            int ignited = 0; bool hitPlayer = false;
-            if (Cfg.MosaicGlintFire.Value && Time.timeScale > 0f && SceneContext.Instance != null)
+            try
             {
-                foreach (var c in Physics.OverlapSphere(p, 3.5f, U.SlimeMask, QueryTriggerInteraction.Ignore))
+                var p = transform.position;
+                Fx.Play("FX FireSlimeDeath", p);
+                Snd.PlayThrottled(Snd.GlintBlast, p, "glintBlast", 2.5f);
+                int ignited = 0; bool hitPlayer = false;
+                if (Cfg.MosaicGlintFire.Value && Time.timeScale > 0f && SceneContext.Instance != null)
                 {
-                    var ig = c != null && c.attachedRigidbody != null ? c.attachedRigidbody.GetComponent<SlimeIgniteReact>() : null;
-                    if (ig != null) { try { ig.Ignite(gameObject); ignited++; } catch { } }
+                    var src = U.Alive(Owner) ? Owner.gameObject : gameObject;
+                    var seen = new HashSet<IntPtr>();
+                    foreach (var c in Physics.OverlapSphere(p, 3.5f, U.SlimeMask, QueryTriggerInteraction.Ignore))
+                    {
+                        var rb = c != null ? c.attachedRigidbody : null;
+                        if (rb == null || !seen.Add(rb.Pointer)) continue;
+                        if (CoopCompat.IsCoop && !CoopCompat.IsLocallySimulated(rb)) continue;
+                        var ig = rb.GetComponent<SlimeIgniteReact>();
+                        if (ig != null) { try { ig.Ignite(src); ignited++; } catch { } }
+                    }
+                    if (U.DistToPlayer(p) < 3.5f) hitPlayer = Dmg.Player(15, src, "BoomSlimeExplode", "SlimeAttack");
                 }
-                if (U.DistToPlayer(p) < 3.5f) hitPlayer = Dmg.Player(15, gameObject, "BoomSlimeExplode", "SlimeAttack");
+                if (Diag.Enabled) ClassicSlimesMod.Log.Msg($"[glint] burst at {p} ignited={ignited} playerHit={hitPlayer} fire={Cfg.MosaicGlintFire.Value}");
             }
-            if (Diag.Enabled) ClassicSlimesMod.Log.Msg($"[glint] burst at {p} ignited={ignited} playerHit={hitPlayer} fire={Cfg.MosaicGlintFire.Value}");
-            Destroy(gameObject);
+            finally
+            {
+                Destroy(gameObject);
+            }
         }
 
         public void Fizzle()
@@ -1834,7 +1956,6 @@ namespace ClassicSlimes
         void OnDestroy()
         {
             All.Remove(this);
-            if (_fx != null) Fx.Stop(_fx);
         }
     }
 
@@ -1986,6 +2107,7 @@ namespace ClassicSlimes
             _smoothedNormal = Vector3.up;
             _smoothedYawRate = 0f;
             _smoothedAccel = 0f;
+            RegisterNoHop();
         }
 
         void Start()
@@ -2025,11 +2147,14 @@ namespace ClassicSlimes
 
             _yaw = YawOf(transform.forward);
             _nextPause = now + U.Rand(5f, 10f);
-            if (Cfg.QuicksilverRuns.Value)
-            {
-                try { foreach (var c in GetComponentsInChildren<SlimeRandomMove>(true)) { NoHop[c.Pointer] = this; _noHopKeys.Add(c.Pointer); } } catch { }
-                try { foreach (var c in GetComponentsInChildren<GotoConsumable>(true)) { NoHop[c.Pointer] = this; _noHopKeys.Add(c.Pointer); } } catch { }
-            }
+            RegisterNoHop();
+        }
+
+        void RegisterNoHop()
+        {
+            // Always register (QsNoHopMove/QsNoHopFood check Cfg.QuicksilverRuns.Value dynamically) so toggling config or re-enabling works
+            try { foreach (var c in GetComponentsInChildren<SlimeRandomMove>(true)) if (c != null) { NoHop[c.Pointer] = this; if (!_noHopKeys.Contains(c.Pointer)) _noHopKeys.Add(c.Pointer); } } catch { }
+            try { foreach (var c in GetComponentsInChildren<GotoConsumable>(true)) if (c != null) { NoHop[c.Pointer] = this; if (!_noHopKeys.Contains(c.Pointer)) _noHopKeys.Add(c.Pointer); } } catch { }
         }
 
         void OnDestroy()
@@ -3002,7 +3127,7 @@ namespace ClassicSlimes
                         var target = (isRadMat || rad) ? (radMat != null ? radMat : Visuals.QsChargedMat) : Visuals.QsChargedMat;
                         if (target == null || !Fx.HealthyMaterial(target) || m == target) continue;
                         _swaps.Add(new Swap { R = r, I = i, Orig = m, Applied = target });
-                        mats[i] = target;
+                        Gc.Set(mats, i, target);
                         any = true;
                     }
                     if (any) r.sharedMaterials = mats;
@@ -3014,7 +3139,7 @@ namespace ClassicSlimes
                 if (sw.R == null || sw.Orig == null) continue;
                 var mats = sw.R.sharedMaterials;
                 if (mats == null || sw.I >= mats.Length || mats[sw.I] != sw.Applied) continue;   // re-applied by the game meanwhile
-                mats[sw.I] = sw.Orig;
+                Gc.Set(mats, sw.I, sw.Orig);
                 sw.R.sharedMaterials = mats;
             }
             _swaps.Clear();
@@ -3159,16 +3284,18 @@ namespace ClassicSlimes
         /// <summary>Dev: hold one body mask (0-2 pixel masks, 3+ tear masks; -1 = animate) with or without the colour flash.</summary>
         public static int DevMask = -1;
         public static bool DevFlash;
-        static readonly Dictionary<(IntPtr, bool), SlimeAppearance> Disguises = new();
+        static readonly Dictionary<(IntPtr, bool), (SlimeAppearance App, IntPtr Ptr)> Disguises = new();
         static readonly HashSet<IntPtr> DisguisePtrs = new();
         static List<SlimeFace> _faces;
+
+        internal static bool IsDisguiseAppearance(SlimeAppearance a) => U.Alive(a) && DisguisePtrs.Contains(a.Pointer);
 
         SlimeAppearanceApplicator _app;
         SlimeAppearance _own, _disguise;
         Vacuumable _vac;
         CalmedByWaterSpray _calm;
         Rigidbody _rb;
-        bool _disguised, _debugged, _inBurst, _lastRadiant, _spawnGrounded, _vacUnlocked;
+        bool _disguised, _debugged, _inBurst, _lastRadiant, _spawnGrounded, _vacUnlocked, _needsReapplyOnEnable;
         float _nextDisguise, _disguiseUntil, _nextFlicker, _flickerEnd, _heldTime;
         float _nextBlink, _rubberAt = -1f, _calmUntil, _nextJitter, _nextWaterFx, _nextHeldFx;
         int _blinkFrame = -10, _swRefreshFrames;
@@ -3315,14 +3442,37 @@ namespace ClassicSlimes
 
         void OnEnable()
         {
+            if (!All.Contains(this)) All.Add(this);
             _swRefreshFrames = 2;
             _nextDisguise = Mathf.Max(_nextDisguise, Time.time + U.Rand(1.5f, 4.5f));
-            Behaviours.RefreshSquashWobble(gameObject, false);
+            // Defer _needsReapplyOnEnable to Update() so ApplyAppearance never runs mid-Unhibernate().
+            if (!_needsReapplyOnEnable)
+                Behaviours.RefreshSquashWobble(gameObject, false);
+        }
+
+        SlimeAppearance ResolveOwnAppearance()
+        {
+            if (U.Alive(_own)) return _own;
+            var spec = SlimeFactory.Spec("Glitch");
+            var def = spec != null ? spec.Def : null;
+            if (def == null) return null;
+            try
+            {
+                var sr = GetComponent<Il2CppMonomiPark.SlimeRancher.Slime.SlimeRadiant>();
+                if (sr != null && sr.IsRadiant && def.RadiantBase != null) { _own = def.RadiantBase; return _own; }
+            }
+            catch { }
+            if (def.AppearancesDefault != null && def.AppearancesDefault.Length > 0)
+            {
+                _own = def.AppearancesDefault[0];
+                return _own;
+            }
+            return null;
         }
 
         void Start()
         {
-            All.Add(this);
+            if (!All.Contains(this)) All.Add(this);
             _app = GetComponent<SlimeAppearanceApplicator>();
             _vac = GetComponent<Vacuumable>();
             _calm = GetComponent<CalmedByWaterSpray>();
@@ -3352,7 +3502,19 @@ namespace ClassicSlimes
 
         void OnDisable()
         {
-            if (_disguised) Reveal(false);
+            // Never call _app.ApplyAppearance() / RefreshSquashWobble() / EnsureGroundedOnSlope() inside OnDisable:
+            // during RegionMember.Hibernate() or Destroy() that breaks pooled renderers and hibernation state!
+            if (_disguised || (_app != null && _app.Appearance != null && DisguisePtrs.Contains(_app.Appearance.Pointer)))
+            {
+                _disguised = false;
+                _flickerEnd = 0f;
+                var own = ResolveOwnAppearance();
+                if (_app != null && own != null)
+                {
+                    try { _app.Appearance = own; } catch { }
+                    _needsReapplyOnEnable = true;
+                }
+            }
             _rubberAt = -1f;
             _heldTime = 0f;
             _fleePendingAt = -1f;
@@ -3426,15 +3588,19 @@ namespace ClassicSlimes
             var deadKeys = new List<(IntPtr, bool)>();
             foreach (var kv in Disguises)
             {
-                if (kv.Value == null || !MaterialsOk(kv.Value) || !FaceOk(kv.Value._face))
+                var app = kv.Value.App;
+                if (!U.Alive(app) || !MaterialsOk(app) || !FaceOk(app._face))
                     deadKeys.Add(kv.Key);
             }
             foreach (var k in deadKeys)
             {
-                if (Disguises.TryGetValue(k, out var dead) && dead != null)
+                if (Disguises.TryGetValue(k, out var dead))
                 {
-                    DisguisePtrs.Remove(dead.Pointer);
-                    try { Object.Destroy(dead); } catch { }
+                    DisguisePtrs.Remove(dead.Ptr);
+                    if (U.Alive(dead.App))
+                    {
+                        try { Object.Destroy(dead.App); } catch { }
+                    }
                 }
                 Disguises.Remove(k);
             }
@@ -3445,27 +3611,62 @@ namespace ClassicSlimes
         {
             foreach (var g in All.ToArray())
             {
-                if (g == null || g._app == null) continue;
+                if (!U.Alive(g) || !U.Alive(g._app)) continue;
+                if (!g.gameObject.activeInHierarchy)
+                {
+                    g._needsReapplyOnEnable = true;
+                    continue;
+                }
                 if (!g._disguised) g._own = g._app.Appearance;
-                if (g._own != null && !g._disguised) g.Apply(g._own);
+                if (U.Alive(g._own) && !g._disguised) g.Apply(g._own);
             }
         }
 
         public static void RevertAllForSave()
         {
+            var seen = new HashSet<IntPtr>();
+            var targets = new List<GlitchSlime>();
             for (int i = All.Count - 1; i >= 0; i--)
-                if (All[i] == null) All.RemoveAt(i);
-            foreach (var g in All.ToArray())
             {
-                if (g == null) continue;
+                if (!U.Alive(All[i])) { All.RemoveAt(i); continue; }
+                if (seen.Add(All[i].Pointer)) targets.Add(All[i]);
+            }
+            try
+            {
+                // Also scan inactive/hibernated Glitch slimes so none can leak GlitchDisguise_* into PullActors
+                foreach (var g in Object.FindObjectsOfType<GlitchSlime>(true))
+                    if (U.Alive(g) && seen.Add(g.Pointer)) targets.Add(g);
+            }
+            catch { }
+            foreach (var g in targets)
+            {
+                if (!U.Alive(g)) continue;
                 bool showingDisguise = g._disguised
-                    || (g._app != null && g._app.Appearance != null && DisguisePtrs.Contains(g._app.Appearance.Pointer));
-                if (showingDisguise) g.Reveal(false);
+                    || (U.Alive(g._app) && U.Alive(g._app.Appearance) && DisguisePtrs.Contains(g._app.Appearance.Pointer));
+                if (!showingDisguise) continue;
+                g._disguised = false;
+                g._flickerEnd = 0f;
+                g._nextDisguise = Time.time + U.Rand(8f, 20f);
+                var own = g.ResolveOwnAppearance();
+                if (!U.Alive(g._app) || !U.Alive(own)) continue;
+                if (g.gameObject.activeInHierarchy)
+                    g.Apply(own, skipPhysics: true);
+                else
+                {
+                    try { g._app.Appearance = own; } catch { }
+                    g._needsReapplyOnEnable = true;
+                }
             }
         }
 
         void Update()
         {
+            if (_needsReapplyOnEnable)
+            {
+                _needsReapplyOnEnable = false;
+                var own = ResolveOwnAppearance();
+                if (U.Alive(own) && U.Alive(_app)) Apply(own);
+            }
             if (_swRefreshFrames > 0)
             {
                 _swRefreshFrames--;
@@ -3576,14 +3777,14 @@ namespace ClassicSlimes
             if (now > _disguiseUntil) Reveal(false);
         }
 
-        void Apply(SlimeAppearance a)
+        void Apply(SlimeAppearance a, bool skipPhysics = false)
         {
             if (a == null || _app == null) return;
             try { _app.Appearance = a; _app.ApplyAppearance(); }
             catch (Exception e) { ClassicSlimesMod.Log.Warning("Glitch apply: " + e.Message); }
             _swRefreshFrames = 2;
             Behaviours.RefreshSquashWobble(gameObject, true);
-            if (_vac == null || (!_vac.IsHeld() && !_vac.IsLaunched()))
+            if (!skipPhysics && (_vac == null || (!_vac.IsHeld() && !_vac.IsLaunched())))
                 EnsureGroundedOnSlope(Mathf.Max(0.3f, transform.lossyScale.x));
         }
 
@@ -3637,7 +3838,7 @@ namespace ClassicSlimes
                 if (_burst != null) _burst.Emit(12);
                 TriggerBurst(0.3f);
             }
-            Apply(_own);
+            Apply(ResolveOwnAppearance());
         }
 
         /// <summary>Panic: hops away from the rancher every half second, now and then blinks a few metres further away.</summary>
@@ -3824,17 +4025,38 @@ namespace ClassicSlimes
                     sc.PlayerState.AddCurrency(CurrencyDefinitionExtensions.GetDefaultCurrencyIfNull(null), reward, true, null);
             }
             catch (Exception e) { ClassicSlimesMod.Log.Warning("Glitch reward: " + e.Message); }
-            try
+            if (_vac != null && _vac.IsHeld())
             {
-                foreach (var sw in GetComponentsInChildren<SquashWobbleViaShader>(true))
+                try
                 {
-                    if (sw == null) continue;
-                    try { sw.ClearGlobalArrayIndex(); sw.enabled = false; } catch { }
+                    var pl = U.Player;
+                    var vi = U.Alive(pl) ? pl.GetComponentInChildren<Il2CppMonomiPark.SlimeRancher.Player.PlayerItems.VacuumItem>(true) : null;
+                    if (U.Alive(vi) && U.Alive(vi._held) && vi._held.Pointer == gameObject.Pointer)
+                        vi.ClearHeld();
+                    else
+                        _vac.Release();
                 }
+                catch { }
             }
-            catch { }
+            bool localDestroy = !CoopCompat.IsCoopClient || CoopCompat.IsLocallySimulated(_rb);
+            if (localDestroy)
+            {
+                try
+                {
+                    foreach (var sw in GetComponentsInChildren<SquashWobbleViaShader>(true))
+                    {
+                        if (sw == null) continue;
+                        try { sw.ClearGlobalArrayIndex(); sw.enabled = false; } catch { }
+                    }
+                }
+                catch { }
+            }
             try { CoopCompat.DestroySharedActor(gameObject, "ClassicSlimes.GlitchDebugged", false); }
-            catch { Destroy(gameObject); }
+            catch
+            {
+                try { Destroyer.DestroyActor(gameObject, "ClassicSlimes.GlitchDebugged", true); }
+                catch { Destroy(gameObject); }
+            }
         }
 
         static bool MaterialsOk(SlimeAppearance a)
@@ -3970,21 +4192,23 @@ namespace ClassicSlimes
 
         static SlimeAppearance DisguiseOf(SlimeAppearance a, bool radiant)
         {
-            if (Disguises.TryGetValue((a.Pointer, radiant), out var d) && d != null)
+            if (Disguises.TryGetValue((a.Pointer, radiant), out var entry))
             {
-                if (MaterialsOk(d) && (d._face == null || FaceOk(d._face))) return d;
-                DisguisePtrs.Remove(d.Pointer);
-                try { Object.Destroy(d); } catch { }
+                var existing = entry.App;
+                if (U.Alive(existing) && MaterialsOk(existing) && (existing._face == null || FaceOk(existing._face)))
+                    return existing;
+                DisguisePtrs.Remove(entry.Ptr);
+                if (U.Alive(existing)) { try { Object.Destroy(existing); } catch { } }
                 Disguises.Remove((a.Pointer, radiant));
             }
-            d = Object.Instantiate(a);
+            var d = Object.Instantiate(a);
             d.name = (radiant ? "GlitchRadDisguise_" : "GlitchDisguise_") + a.name;
             d.hideFlags = HideFlags.DontUnloadUnusedAsset;
             if (!radiant) d._appearType = SlimeAppearance.AppearanceType.DEFAULT;
             var face = WrongFace(a._face);
             if (face != null) d._face = face;
             else if (!FaceOk(d._face)) { Object.Destroy(d); return null; }
-            Disguises[(a.Pointer, radiant)] = d;
+            Disguises[(a.Pointer, radiant)] = (d, d.Pointer);
             DisguisePtrs.Add(d.Pointer);
             return d;
         }

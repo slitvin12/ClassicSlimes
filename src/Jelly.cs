@@ -74,23 +74,30 @@ namespace ClassicSlimes
 
         public void Kick(Vector3 localVel) { _v += localVel; }
 
+        static bool IsFinite(Vector3 v) => float.IsFinite(v.x) && float.IsFinite(v.y) && float.IsFinite(v.z);
+
         // the top of the slime lags behind every change of the body's velocity (spring-damper, slime-local space)
         Vector3 Spring()
         {
             float dt = Mathf.Min(Time.deltaTime, 0.05f);
-            if (dt <= 0f) return _x;
+            if (dt <= 0f || !float.IsFinite(dt)) return IsFinite(_x) ? _x : Vector3.zero;
             var vel = _rb != null && !_rb.isKinematic ? _rb.linearVelocity : Vector3.zero;
+            if (!IsFinite(vel)) vel = Vector3.zero;
+            if (!IsFinite(_x)) _x = Vector3.zero;
+            if (!IsFinite(_v)) _v = Vector3.zero;
             if (_haveVel)
             {
                 var dv = _root.InverseTransformDirection(vel - _lastVel);
-                if (dv.sqrMagnitude > 400f) dv = dv.normalized * 20f;   // vacuum shots, teleports
+                if (!IsFinite(dv)) dv = Vector3.zero;
+                else if (dv.sqrMagnitude > 400f) dv = dv.normalized * 20f;   // vacuum shots, teleports
                 _v -= dv * Inertia;
             }
             _lastVel = vel; _haveVel = true;
             float w = Freq * 2f * Mathf.PI;
             _v += (-w * w * _x - 2f * Damp * w * _v) * dt;
             _x += _v * dt;
-            if (_x.sqrMagnitude > 0.36f) _x = _x.normalized * 0.6f;
+            if (!IsFinite(_x) || !IsFinite(_v)) { _x = Vector3.zero; _v = Vector3.zero; }
+            else if (_x.sqrMagnitude > 0.36f) _x = _x.normalized * 0.6f;
             return _x;
         }
 

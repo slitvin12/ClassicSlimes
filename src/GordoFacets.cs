@@ -82,17 +82,12 @@ namespace ClassicSlimes
         }
 
         static readonly HashSet<IntPtr> _ownedMeshes = new();
+        static IntPtr _prefabMeshPtr;
 
         static GameObject Build(GameObject gordo, SkinnedMeshRenderer body, bool log)
         {
-            var old = Find(gordo.transform, ShellName);
-            if (old != null)
-            {
-                var oldSmr = old.GetComponent<SkinnedMeshRenderer>();
-                if (oldSmr != null && oldSmr.sharedMesh != null && _ownedMeshes.Remove(oldSmr.sharedMesh.Pointer))
-                    Object.Destroy(oldSmr.sharedMesh);
-                Object.DestroyImmediate(old.gameObject);
-            }
+            // Cotton stores prefabs under Library.rootOBJ inside DontDestroyOnLoad where scene.IsValid() == true!
+            bool isPrefab = !gordo.scene.IsValid() || string.Equals(gordo.scene.name, "DontDestroyOnLoad", StringComparison.Ordinal);
             var mesh = Res.MeshCopy(MeshName);
             var mat = Glass();
             if (mesh == null || mat == null) { if (mesh != null) Object.Destroy(mesh); Log.Warning("Mosaic gordo facets: " + (mesh == null ? "mesh " + MeshName : "glass material") + " missing"); return null; }
@@ -100,7 +95,23 @@ namespace ClassicSlimes
             var bones = new Transform[BoneNames.Length];
             for (int i = 0; i < bones.Length; i++)
                 if ((bones[i] = Find(gordo.transform, BoneNames[i])) == null) { Object.Destroy(mesh); Log.Warning("Mosaic gordo facets: no bone " + BoneNames[i]); return null; }
+
+            // Only destroy the previous shell AFTER the replacement mesh/material/bones succeeded
+            var old = Find(gordo.transform, ShellName);
+            if (old != null)
+            {
+                var oldSmr = old.GetComponent<SkinnedMeshRenderer>();
+                if (oldSmr != null && oldSmr.sharedMesh != null)
+                {
+                    IntPtr oldPtr = oldSmr.sharedMesh.Pointer;
+                    // Never destroy the shared prefab mesh when rebuilding a live scene instance
+                    if (!isPrefab && oldPtr != _prefabMeshPtr && _ownedMeshes.Remove(oldPtr))
+                        Object.Destroy(oldSmr.sharedMesh);
+                }
+                Object.DestroyImmediate(old.gameObject);
+            }
             _ownedMeshes.Add(mesh.Pointer);
+            if (isPrefab) _prefabMeshPtr = mesh.Pointer;
             var bt = body.transform;
             var go = new GameObject(ShellName) { layer = body.gameObject.layer };
             go.transform.SetParent(bt.parent, false);
@@ -138,7 +149,7 @@ namespace ClassicSlimes
             mesh.bindposes = bp;
             var smr = go.AddComponent<SkinnedMeshRenderer>();
             smr.sharedMesh = mesh;
-            smr.bones = bones;
+            smr.bones = Gc.Array(bones);
             smr.rootBone = body.rootBone != null ? body.rootBone : bones[0];
             smr.sharedMaterial = mat;
             smr.shadowCastingMode = ShadowCastingMode.Off;
@@ -274,9 +285,11 @@ namespace ClassicSlimes
             var want = Body == "smooth" && On ? Smooth() : Tiles;
             if (body == null || want == null) return;
             var mats = body.sharedMaterials;
-            if (mats.Length == 0 || mats[0] == want) return;
-            mats[0] = want;
-            body.sharedMaterials = mats;
+            if (mats == null || mats.Length == 0 || mats[0] == want) return;
+            var arr = new Material[mats.Length];
+            arr[0] = want;
+            for (int i = 1; i < mats.Length; i++) arr[i] = mats[i];
+            body.sharedMaterials = Gc.Array(arr);
         }
 
         /// <summary>Main.OnUpdate: the rainbow reflection slowly runs over the facets, like over the Mosaic slimes.</summary>

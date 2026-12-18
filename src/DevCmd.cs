@@ -31,6 +31,14 @@ namespace ClassicSlimes
 
         static readonly List<(Transform t, Rigidbody rb, float until, float next)> _tracks = new();
 
+        internal static void ClearSession()
+        {
+            _frozen.Clear();
+            _sweeps.Clear();
+            _tracks.Clear();
+            _hiddenVac.Clear();
+        }
+
         public static void Tick()
         {
             for (int i = _tracks.Count - 1; i >= 0; i--)
@@ -436,7 +444,7 @@ namespace ClassicSlimes
                             {
                                 var mats = r.sharedMaterials;
                                 if (mats == null || mats.Length == 0 || mats[0] == null || !mats[0].name.Contains("MosaicBody")) continue;
-                                r.sharedMaterials = new Il2CppReferenceArray<Material>(coat != null ? new[] { mats[0], coat } : new[] { mats[0] });
+                                r.sharedMaterials = Gc.Array(coat != null ? new[] { mats[0], coat } : new[] { mats[0] });
                                 n++;
                             }
                         L($"mcoat {a[1]} -> {n} renderers ({(coat != null ? coat.shader.name : "-")})");
@@ -800,15 +808,27 @@ namespace ClassicSlimes
             if (tex == null) { foreach (var t in Resources.FindObjectsOfTypeAll<Texture2D>()) if (t != null && t.name == matName) { tex = t; break; } }
             if (tex == null) { L("texdump: nothing for " + matName + " " + prop); return; }
             var rt = RenderTexture.GetTemporary(tex.width, tex.height, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
-            Graphics.Blit(tex, rt);
-            var prev = RenderTexture.active; RenderTexture.active = rt;
-            var outT = new Texture2D(tex.width, tex.height, TextureFormat.RGBA32, false);
-            outT.ReadPixels(new Rect(0, 0, tex.width, tex.height), 0, 0); outT.Apply();
-            RenderTexture.active = prev; RenderTexture.ReleaseTemporary(rt);
-            var png = Il2CppImageConversionManager.EncodeToPNG(outT);
-            var file = Path.Combine(Diag.Dir, "tex_" + tex.name + ".png");
-            File.WriteAllBytes(file, png);
-            L($"texdump {tex.name} {tex.width}x{tex.height} -> {file}");
+            var prev = RenderTexture.active;
+            Texture2D outT = null;
+            try
+            {
+                Graphics.Blit(tex, rt);
+                RenderTexture.active = rt;
+                outT = new Texture2D(tex.width, tex.height, TextureFormat.RGBA32, false);
+                outT.ReadPixels(new Rect(0, 0, tex.width, tex.height), 0, 0);
+                outT.Apply();
+                var png = Il2CppImageConversionManager.EncodeToPNG(outT);
+                Directory.CreateDirectory(Diag.Dir);
+                var file = Path.Combine(Diag.Dir, "tex_" + tex.name + ".png");
+                File.WriteAllBytes(file, png);
+                L($"texdump {tex.name} {tex.width}x{tex.height} -> {file}");
+            }
+            finally
+            {
+                RenderTexture.active = prev;
+                RenderTexture.ReleaseTemporary(rt);
+                if (outT != null) UnityEngine.Object.Destroy(outT);
+            }
         }
 
         static void Locs()
@@ -1199,7 +1219,7 @@ namespace ClassicSlimes
             var qs = go.GetComponent<QuicksilverSlime>();
             var rb = go.GetComponent<Rigidbody>();
             if (qs != null) qs.Overcharge(6f);
-            if (rb != null) rb.velocity = openRight * 11f;
+            if (rb != null && !rb.isKinematic) rb.linearVelocity = openRight * 11f;
             float t0 = Time.time, nextLog = 0f;
             L($"[qsshow] START pos={pos} clearDist={bestDist:0.1}m");
             while (Time.time - t0 < 1.5f && go != null)

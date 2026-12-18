@@ -1366,13 +1366,14 @@ namespace ClassicSlimes
                     bool wasAliveInSocket = sock.State == SocketState.Socketed || sock.State == SocketState.Growing;
                     ClearSocketActorRefs(sock);
 
-                    if (go != null)
+                    if (!IsDead(go))
                     {
                         if (IsHeldOrOffIsland(go))
                         {
                             // Beatrix is actively vacuuming/holding this fruit during autosave -> release cleanly & DO NOT destroy!
                             if (sock.IsTreeSocket) SetIgnoreTreeCollisions(rt, go, false);
                             RestoreDetachedPhysics(go, sock.DefaultScale, sock.OrigDrag, sock.OrigAngDrag);
+                            RestoreNativeHibernation(go);
                             if (preserveCooldowns)
                             {
                                 sock.State = SocketState.Empty;
@@ -1411,9 +1412,13 @@ namespace ClassicSlimes
                 var entry = _loose[i];
                 _managedPtrs.Remove(entry.Ptr);
                 _loose.RemoveAt(i);
-                if (entry.Go == null) continue;
+                if (IsDead(entry.Go)) continue;
                 if (entry.RestoreTreeCol) SetIgnoreTreeCollisions(entry.SourceTree, entry.Go, false);
-                if (IsHeldOrOffIsland(entry.Go)) continue;
+                if (IsHeldOrOffIsland(entry.Go))
+                {
+                    RestoreNativeHibernation(entry.Go);
+                    continue;
+                }
                 SafeDestroyActor(entry.Go, "ClassicSlimes.IslandGroveSaveClean");
                 removed++;
             }
@@ -1895,9 +1900,24 @@ namespace ClassicSlimes
             }
         }
 
+        static void RestoreNativeHibernation(GameObject go)
+        {
+            if (IsDead(go)) return;
+            try
+            {
+                var rm = go.GetComponent<RegionMember>();
+                if (U.Alive(rm))
+                {
+                    if (rm._hibernating) rm.Unhibernate();
+                    rm.CanHibernate = true;
+                }
+            }
+            catch { }
+        }
+
         static void RestoreDetachedPhysics(GameObject go, Vector3 defaultScale, float origDrag, float origAngDrag)
         {
-            if (go == null) return;
+            if (IsDead(go)) return;
             try
             {
                 if (defaultScale.sqrMagnitude > 1e-6f)
@@ -1906,11 +1926,13 @@ namespace ClassicSlimes
             catch { }
             try
             {
+                var vac = go.GetComponent<Vacuumable>();
+                bool vacControlled = U.Alive(vac) && (vac.IsCaptive() || vac.IsHeld());
                 var rb = go.GetComponent<Rigidbody>();
-                if (rb != null)
+                if (U.Alive(rb))
                 {
                     rb.isKinematic = false;
-                    rb.useGravity = true;
+                    if (!vacControlled) rb.useGravity = true;
                     rb.linearDamping = origDrag;
                     rb.angularDamping = origAngDrag;
                     rb.WakeUp();
@@ -2204,7 +2226,7 @@ namespace ClassicSlimes
             for (int i = _loose.Count - 1; i >= 0; i--)
             {
                 var e = _loose[i];
-                if (e.Go == null)
+                if (IsDead(e.Go))
                 {
                     _managedPtrs.Remove(e.Ptr);
                     _loose.RemoveAt(i);
@@ -2217,6 +2239,7 @@ namespace ClassicSlimes
                 }
                 if (IsHeldOrOffIsland(e.Go))
                 {
+                    RestoreNativeHibernation(e.Go);
                     _managedPtrs.Remove(e.Ptr);
                     _loose.RemoveAt(i);
                     continue;
@@ -2299,14 +2322,16 @@ namespace ClassicSlimes
             return null;
         }
 
+        static bool IsDead(GameObject go) => ReferenceEquals(go, null) || go.WasCollected || go == null;
+
         static bool IsHeldOrOffIsland(GameObject go)
         {
-            if (go == null) return true;
+            if (IsDead(go)) return true;
             if (CoopCompat.IsHeldByRemotePlayer(go)) return true;
             try
             {
                 var vac = go.GetComponent<Vacuumable>();
-                if (vac != null && (vac.IsHeld() || vac.IsCaptive())) return true;
+                if (vac != null && (vac.IsHeld() || vac.IsCaptive() || vac.IsLaunched() || vac.Pending)) return true;
             }
             catch { }
             return !ClassicIsland.IsOnIsland(go.transform.position);
@@ -2314,10 +2339,10 @@ namespace ClassicSlimes
 
         static void SafeDestroyActor(GameObject go, string source)
         {
-            if (go == null) return;
+            if (IsDead(go)) return;
             try { CoopCompat.DestroySharedActor(go, source, true); }
             catch { try { Object.Destroy(go); } catch { } }
-            try { go.SetActive(false); } catch { }
+            try { if (!IsDead(go)) go.SetActive(false); } catch { }
         }
 
         public static string SummaryFragment()

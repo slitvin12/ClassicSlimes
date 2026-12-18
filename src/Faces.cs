@@ -13,30 +13,49 @@ namespace ClassicSlimes
     /// </summary>
     public static unsafe class Faces
     {
-        static bool _init;
+        static bool _init, _valid;
         static int _elem, _offEx, _offEyes, _offMouth;
 
         static void Init()
         {
             if (_init) return;
+            _init = true;
             var cls = Il2CppClassPointerStore<SlimeExpressionFace>.NativeClassPtr;
+            if (cls == IntPtr.Zero) { ClassicSlimesMod.Log.Error("[faces] SlimeExpressionFace native class missing"); return; }
+            var fEx = IL2CPP.GetIl2CppField(cls, "SlimeExpression");
+            var fEyes = IL2CPP.GetIl2CppField(cls, "Eyes");
+            var fMouth = IL2CPP.GetIl2CppField(cls, "Mouth");
+            if (fEx == IntPtr.Zero || fEyes == IntPtr.Zero || fMouth == IntPtr.Zero)
+            {
+                ClassicSlimesMod.Log.Error("[faces] SlimeExpressionFace field layout changed — raw face access disabled");
+                return;
+            }
             uint align = 0;
             _elem = (int)IL2CPP.il2cpp_class_value_size(cls, ref align);
             int hdr = 2 * IntPtr.Size; // value-type field offsets include the boxed object header
-            _offEx = (int)IL2CPP.il2cpp_field_get_offset(IL2CPP.GetIl2CppField(cls, "SlimeExpression")) - hdr;
-            _offEyes = (int)IL2CPP.il2cpp_field_get_offset(IL2CPP.GetIl2CppField(cls, "Eyes")) - hdr;
-            _offMouth = (int)IL2CPP.il2cpp_field_get_offset(IL2CPP.GetIl2CppField(cls, "Mouth")) - hdr;
-            _init = true;
-            ClassicSlimesMod.Log.Msg($"[faces] elem={_elem} ex={_offEx} eyes={_offEyes} mouth={_offMouth}");
+            _offEx = (int)IL2CPP.il2cpp_field_get_offset(fEx) - hdr;
+            _offEyes = (int)IL2CPP.il2cpp_field_get_offset(fEyes) - hdr;
+            _offMouth = (int)IL2CPP.il2cpp_field_get_offset(fMouth) - hdr;
+            _valid = _elem > 0
+                && _offEx >= 0 && _offEx + 4 <= _elem
+                && _offEyes >= 0 && _offEyes + IntPtr.Size <= _elem
+                && _offMouth >= 0 && _offMouth + IntPtr.Size <= _elem;
+            ClassicSlimesMod.Log.Msg($"[faces] valid={_valid} elem={_elem} ex={_offEx} eyes={_offEyes} mouth={_offMouth}");
         }
 
         static IntPtr Arr(SlimeFace f)
         {
+            if (!U.Alive(f)) return IntPtr.Zero;
             var a = f.ExpressionFaces;
             return a == null ? IntPtr.Zero : a.Pointer;
         }
 
-        static int Len(IntPtr arr) => arr == IntPtr.Zero ? 0 : (int)*(long*)(arr + 3 * IntPtr.Size);
+        static int Len(IntPtr arr)
+        {
+            if (arr == IntPtr.Zero) return 0;
+            long len = *(long*)(arr + 3 * IntPtr.Size);
+            return len > 0 && len <= 4096 ? (int)len : 0;
+        }
         static IntPtr Elem(IntPtr arr, int i) => arr + 4 * IntPtr.Size + i * _elem;
 
         static Material M(IntPtr p) => p == IntPtr.Zero ? null : new Material(p);
@@ -45,6 +64,7 @@ namespace ClassicSlimes
         {
             Init();
             var r = new List<(SlimeFace.SlimeExpression, Material, Material)>();
+            if (f == null || !_valid) return r;
             var arr = Arr(f);
             int n = Len(arr);
             for (int i = 0; i < n; i++)
@@ -56,68 +76,73 @@ namespace ClassicSlimes
         }
 
         static void Set(IntPtr arr, IntPtr addr, Material m) =>
-            IL2CPP.il2cpp_gc_wbarrier_set_field(arr, addr, m == null ? IntPtr.Zero : m.Pointer);
+            IL2CPP.il2cpp_gc_wbarrier_set_field(arr, addr, !U.Alive(m) ? IntPtr.Zero : m.Pointer);
 
         /// <summary>Clones a face and remaps every eye/mouth material (null func or null result keeps the original).
         /// Results are cached per source material so shared materials stay shared.</summary>
         public static SlimeFace Clone(SlimeFace src, string name, Func<Material, Material> eyes, Func<Material, Material> mouth)
         {
             Init();
-            if (src == null) return null;
+            if (src == null || !_valid) return null;
             var f = Object.Instantiate(src);
             f.name = name;
             f.hideFlags |= HideFlags.HideAndDontSave;
             var arr = Arr(f);
             int n = Len(arr);
-            var ce = new Dictionary<IntPtr, Material>();
-            var cm = new Dictionary<IntPtr, Material>();
-            var srcE = new IntPtr[n];
-            var srcM = new IntPtr[n];
-            for (int i = 0; i < n; i++) { var e = Elem(arr, i); srcE[i] = *(IntPtr*)(e + _offEyes); srcM[i] = *(IntPtr*)(e + _offMouth); }
+            var ce = new Dictionary<IntPtr, (Material Mat, IntPtr Ptr)>();
+            var cm = new Dictionary<IntPtr, (Material Mat, IntPtr Ptr)>();
+            var srcE = new Material[n];
+            var srcM = new Material[n];
+            var curE = new Material[n];
+            var curM = new Material[n];
+            for (int i = 0; i < n; i++)
+            {
+                var e = Elem(arr, i);
+                srcE[i] = M(*(IntPtr*)(e + _offEyes));
+                srcM[i] = M(*(IntPtr*)(e + _offMouth));
+            }
             int srcNullE = 0, srcNullM = 0;
             for (int i = 0; i < n; i++)
             {
                 var e = Elem(arr, i);
                 if (*(IntPtr*)(e + _offEyes) == IntPtr.Zero) srcNullE++;
                 if (*(IntPtr*)(e + _offMouth) == IntPtr.Zero) srcNullM++;
-                Remap(arr, e + _offEyes, eyes, ce);
-                Remap(arr, e + _offMouth, mouth, cm);
+                curE[i] = Remap(arr, e + _offEyes, srcE[i], eyes, ce);
+                curM[i] = Remap(arr, e + _offMouth, srcM[i], mouth, cm);
             }
             // a null slot renders with Unity's magenta error material: fill gaps with the HAPPY (default) eyes / mouth,
             // falling back to the first real ones
-            IntPtr firstE = IntPtr.Zero, firstM = IntPtr.Zero;
+            Material firstE = null, fillSrcE = null;
             for (int i = 0; i < n; i++)
             {
                 var e = Elem(arr, i);
                 if ((SlimeFace.SlimeExpression)(*(int*)(e + _offEx)) != SlimeFace.SlimeExpression.HAPPY) continue;
-                firstE = *(IntPtr*)(e + _offEyes);
-                firstM = *(IntPtr*)(e + _offMouth);
+                firstE = curE[i];
+                fillSrcE = srcE[i];
             }
             for (int i = 0; i < n; i++)
             {
-                var e = Elem(arr, i);
-                if (firstE == IntPtr.Zero) firstE = *(IntPtr*)(e + _offEyes);
-                if (firstM == IntPtr.Zero) firstM = *(IntPtr*)(e + _offMouth);
+                if (firstE == null) firstE = curE[i];
+                if (fillSrcE == null) fillSrcE = srcE[i];
             }
-            // source materials of the fillers (for the self-heal below)
-            IntPtr fillSrcE = IntPtr.Zero, fillSrcM = IntPtr.Zero;
-            for (int i = 0; i < n; i++)
-                if ((SlimeFace.SlimeExpression)(*(int*)(Elem(arr, i) + _offEx)) == SlimeFace.SlimeExpression.HAPPY) { fillSrcE = srcE[i]; fillSrcM = srcM[i]; }
-            for (int i = 0; i < n; i++) { if (fillSrcE == IntPtr.Zero) fillSrcE = srcE[i]; if (fillSrcM == IntPtr.Zero) fillSrcM = srcM[i]; }
             // stock faces leave the mouth of a few expressions empty on purpose: SR2 then keeps animating an *instance*
             // of the current mouth and destroys it afterwards. Filling those slots with our shared mouth made the game
             // destroy the shared material (magenta mouths), so empty mouth slots stay empty.
-            for (int i = 0; i < n; i++) { if (srcE[i] == IntPtr.Zero) srcE[i] = fillSrcE; }
+            for (int i = 0; i < n; i++) { if (srcE[i] == null) srcE[i] = fillSrcE; }
             int filled = 0;
             for (int i = 0; i < n; i++)
             {
                 var e = Elem(arr, i);
-                if (*(IntPtr*)(e + _offEyes) == IntPtr.Zero && firstE != IntPtr.Zero) { IL2CPP.il2cpp_gc_wbarrier_set_field(arr, e + _offEyes, firstE); filled++; }
-
+                if (*(IntPtr*)(e + _offEyes) == IntPtr.Zero && firstE != null)
+                {
+                    Set(arr, e + _offEyes, firstE);
+                    curE[i] = firstE;
+                    filled++;
+                }
             }
             ClassicSlimesMod.Log.Msg($"[faces] {name}: {n} expressions, source null eyes/mouths {srcNullE}/{srcNullM}, filled {filled}, new mats {ce.Count}/{cm.Count}");
             f.UpdateCache();
-            _regs.Add(new Reg { Face = f, Name = name, Eyes = eyes, Mouth = mouth, SrcE = srcE, SrcM = srcM, CE = ce, CM = cm });
+            _regs.Add(new Reg { Face = f, Name = name, Eyes = eyes, Mouth = mouth, SrcE = srcE, SrcM = srcM, CurE = curE, CurM = curM, CE = ce, CM = cm });
             return f;
         }
 
@@ -129,44 +154,92 @@ namespace ClassicSlimes
             Func<SlimeFace.SlimeExpression, Material, Material> mouth)
         {
             Init();
-            if (src == null) return null;
+            if (!U.Alive(src) || !_valid) return null;
             var f = Object.Instantiate(src);
             f.name = name;
             f.hideFlags |= HideFlags.HideAndDontSave;
             var arr = Arr(f);
             int n = Len(arr);
-            var ce = new Dictionary<(IntPtr, SlimeFace.SlimeExpression), Material>();
-            var cm = new Dictionary<(IntPtr, SlimeFace.SlimeExpression), Material>();
+            var ce = new Dictionary<(IntPtr, SlimeFace.SlimeExpression), (Material Mat, IntPtr Ptr)>();
+            var cm = new Dictionary<(IntPtr, SlimeFace.SlimeExpression), (Material Mat, IntPtr Ptr)>();
+            var exprs = new SlimeFace.SlimeExpression[n];
+            var srcE = new Material[n];
+            var srcM = new Material[n];
+            var curE = new Material[n];
+            var curM = new Material[n];
+            Material happyEye = null, anyEye = null, happySrcEye = null, anySrcEye = null;
             for (int i = 0; i < n; i++)
             {
                 var e = Elem(arr, i);
                 var ex = (SlimeFace.SlimeExpression)(*(int*)(e + _offEx));
+                exprs[i] = ex;
                 IntPtr pe = *(IntPtr*)(e + _offEyes);
+                var se = M(pe);
+                srcE[i] = se;
                 if (pe != IntPtr.Zero && eyes != null)
                 {
-                    if (!ce.TryGetValue((pe, ex), out var me))
+                    if (!ce.TryGetValue((pe, ex), out var entry))
                     {
-                        var se = M(pe);
-                        me = se != null ? eyes(ex, se) : null;
-                        if (me != null) { Protected.Add(me.Pointer); _exprPinned.Add(me); }
-                        ce[(pe, ex)] = me;
+                        var me = U.Alive(se) ? eyes(ex, se) : null;
+                        if (U.Alive(me)) { Mat.Track(me); Protected.Add(me.Pointer); _exprPinned.Add(me); }
+                        entry = (me, U.Alive(me) ? me.Pointer : IntPtr.Zero);
+                        ce[(pe, ex)] = entry;
                     }
-                    if (me != null) Set(arr, e + _offEyes, me);
+                    if (U.Alive(entry.Mat))
+                    {
+                        Set(arr, e + _offEyes, entry.Mat);
+                        curE[i] = entry.Mat;
+                        if (ex == SlimeFace.SlimeExpression.HAPPY) { happyEye = entry.Mat; happySrcEye = se; }
+                        if (anyEye == null) { anyEye = entry.Mat; anySrcEye = se; }
+                    }
+                    else curE[i] = se;
+                }
+                else if (pe != IntPtr.Zero)
+                {
+                    curE[i] = se;
+                    if (ex == SlimeFace.SlimeExpression.HAPPY) { happyEye = se; happySrcEye = se; }
+                    if (anyEye == null) { anyEye = se; anySrcEye = se; }
                 }
                 IntPtr pm = *(IntPtr*)(e + _offMouth);
+                var sm = M(pm);
+                srcM[i] = sm;
                 if (pm != IntPtr.Zero && mouth != null)
                 {
-                    if (!cm.TryGetValue((pm, ex), out var mm))
+                    if (!cm.TryGetValue((pm, ex), out var entry))
                     {
-                        var sm = M(pm);
-                        mm = sm != null ? mouth(ex, sm) : null;
-                        if (mm != null) { Protected.Add(mm.Pointer); _exprPinned.Add(mm); }
-                        cm[(pm, ex)] = mm;
+                        var mm = U.Alive(sm) ? mouth(ex, sm) : null;
+                        if (U.Alive(mm)) { Mat.Track(mm); Protected.Add(mm.Pointer); _exprPinned.Add(mm); }
+                        entry = (mm, U.Alive(mm) ? mm.Pointer : IntPtr.Zero);
+                        cm[(pm, ex)] = entry;
                     }
-                    if (mm != null) Set(arr, e + _offMouth, mm);
+                    if (U.Alive(entry.Mat)) { Set(arr, e + _offMouth, entry.Mat); curM[i] = entry.Mat; }
+                    else curM[i] = sm;
+                }
+                else if (pm != IntPtr.Zero) curM[i] = sm;
+            }
+            var fillEye = happyEye != null ? happyEye : anyEye;
+            var fillSrcEye = happySrcEye != null ? happySrcEye : anySrcEye;
+            if (fillEye != null)
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    var e = Elem(arr, i);
+                    if (*(IntPtr*)(e + _offEyes) == IntPtr.Zero)
+                    {
+                        Set(arr, e + _offEyes, fillEye);
+                        curE[i] = fillEye;
+                        if (srcE[i] == null) srcE[i] = fillSrcEye;
+                    }
                 }
             }
             f.UpdateCache();
+            _regs.Add(new Reg
+            {
+                Face = f, Name = name,
+                EyesByExpr = eyes, MouthByExpr = mouth, Exprs = exprs,
+                SrcE = srcE, SrcM = srcM, CurE = curE, CurM = curM,
+                CEByExpr = ce, CMByExpr = cm
+            });
             return f;
         }
 
@@ -178,8 +251,11 @@ namespace ClassicSlimes
         {
             public SlimeFace Face; public string Name;
             public Func<Material, Material> Eyes, Mouth;
-            public IntPtr[] SrcE, SrcM;
-            public Dictionary<IntPtr, Material> CE, CM;
+            public Func<SlimeFace.SlimeExpression, Material, Material> EyesByExpr, MouthByExpr;
+            public SlimeFace.SlimeExpression[] Exprs;
+            public Material[] SrcE, SrcM, CurE, CurM;
+            public Dictionary<IntPtr, (Material Mat, IntPtr Ptr)> CE, CM;
+            public Dictionary<(IntPtr, SlimeFace.SlimeExpression), (Material Mat, IntPtr Ptr)> CEByExpr, CMByExpr;
         }
         static readonly List<Reg> _regs = new();
         /// <summary>Native pointers of the eye/mouth materials made for our faces (see DestroyGuard).</summary>
@@ -193,78 +269,165 @@ namespace ClassicSlimes
             int d = 0;
             foreach (var r in _regs)
             {
-                foreach (var m in r.CE.Values) if ((object)m != null && m == null) d++;
-                foreach (var m in r.CM.Values) if ((object)m != null && m == null) d++;
+                if (r.CE != null) foreach (var entry in r.CE.Values) if (!ReferenceEquals(entry.Mat, null) && !U.Alive(entry.Mat)) d++;
+                if (r.CM != null) foreach (var entry in r.CM.Values) if (!ReferenceEquals(entry.Mat, null) && !U.Alive(entry.Mat)) d++;
+                if (r.CEByExpr != null) foreach (var entry in r.CEByExpr.Values) if (!ReferenceEquals(entry.Mat, null) && !U.Alive(entry.Mat)) d++;
+                if (r.CMByExpr != null) foreach (var entry in r.CMByExpr.Values) if (!ReferenceEquals(entry.Mat, null) && !U.Alive(entry.Mat)) d++;
             }
             return d;
         }
 
         public static bool IsOurs(SlimeFace f)
         {
-            if (f == null) return false;
+            if (!U.Alive(f)) return false;
             var p = f.Pointer;
-            foreach (var r in _regs) if (r.Face != null && r.Face.Pointer == p) return true;
+            foreach (var r in _regs) if (U.Alive(r.Face) && r.Face.Pointer == p) return true;
             return false;
         }
 
-        static bool Alive(IntPtr p)
-        {
-            if (p == IntPtr.Zero) return false;
-            var m = new Material(p);
-            return m != null;
-        }
+        static bool Alive(Material m) => U.Alive(m);
 
         public static void Tick()
         {
+            if (!_valid) return;
             foreach (var r in _regs)
             {
-                if (r.Face == null) continue;
+                if (!U.Alive(r.Face)) continue;
                 var arr = Arr(r.Face);
                 int n = Math.Min(Len(arr), r.SrcE.Length);
                 bool changed = false;
-                for (int i = 0; i < n; i++)
+                if (r.CEByExpr != null)
                 {
-                    var e = Elem(arr, i);
-                    changed |= Heal(arr, e + _offEyes, r.SrcE[i], r.Eyes, r.CE, r.Name + ".eyes");
-                    changed |= Heal(arr, e + _offMouth, r.SrcM[i], r.Mouth, r.CM, r.Name + ".mouth");
+                    for (int i = 0; i < n; i++)
+                    {
+                        var e = Elem(arr, i);
+                        var ex = r.Exprs != null && i < r.Exprs.Length ? r.Exprs[i] : SlimeFace.SlimeExpression.HAPPY;
+                        changed |= HealByExpr(arr, e + _offEyes, ex, r.SrcE[i], ref r.CurE[i], r.EyesByExpr, r.CEByExpr, r.Name + ".eyes");
+                        changed |= HealByExpr(arr, e + _offMouth, ex, r.SrcM[i], ref r.CurM[i], r.MouthByExpr, r.CMByExpr, r.Name + ".mouth");
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < n; i++)
+                    {
+                        var e = Elem(arr, i);
+                        changed |= Heal(arr, e + _offEyes, r.SrcE[i], ref r.CurE[i], r.Eyes, r.CE, r.Name + ".eyes");
+                        changed |= Heal(arr, e + _offMouth, r.SrcM[i], ref r.CurM[i], r.Mouth, r.CM, r.Name + ".mouth");
+                    }
                 }
                 if (changed) r.Face.UpdateCache();
             }
         }
 
-        static bool Heal(IntPtr arr, IntPtr addr, IntPtr src, Func<Material, Material> fn, Dictionary<IntPtr, Material> cache, string what)
+        static bool HealByExpr(IntPtr arr, IntPtr addr, SlimeFace.SlimeExpression ex, Material src, ref Material curTracked,
+            Func<SlimeFace.SlimeExpression, Material, Material> fn,
+            Dictionary<(IntPtr, SlimeFace.SlimeExpression), (Material Mat, IntPtr Ptr)> cache, string what)
         {
             var cur = *(IntPtr*)addr;
-            if (Alive(cur)) return false;
-            Material m = null;
-            if (src != IntPtr.Zero)
+            if (cur != IntPtr.Zero && Alive(curTracked) && curTracked.Pointer == cur) return false;
+            if (cur == IntPtr.Zero && !Alive(src)) return false;
+            if (cur != IntPtr.Zero)
             {
-                if (cache.TryGetValue(src, out var c) && c != null) m = c;
-                else if (Alive(src))
+                var live = M(cur);
+                if (Alive(live)) { curTracked = live; return false; }
+            }
+            Material m = null;
+            if (Alive(src))
+            {
+                var key = (src.Pointer, ex);
+                if (cache.TryGetValue(key, out var entry))
                 {
-                    var sm = new Material(src);
-                    try { m = fn != null ? fn(sm) : sm; } catch (Exception ex) { ClassicSlimesMod.Log.Warning("[faces] heal: " + ex.Message); }
-                    if (m != null && fn != null) { cache[src] = m; Mat.Track(m); Protected.Add(m.Pointer); }
+                    if (Alive(entry.Mat)) m = entry.Mat;
+                    else
+                    {
+                        if (entry.Ptr != IntPtr.Zero) Protected.Remove(entry.Ptr);
+                        cache.Remove(key);
+                    }
+                }
+                if (m == null)
+                {
+                    try { m = fn != null ? fn(ex, src) : src; } catch (Exception exx) { ClassicSlimesMod.Log.Warning("[faces] heal: " + exx.Message); }
+                    if (Alive(m) && fn != null)
+                    {
+                        cache[key] = (m, m.Pointer);
+                        Mat.Track(m);
+                        Protected.Add(m.Pointer);
+                        _exprPinned.Add(m);
+                    }
                 }
             }
-            if (m == null) return false;
+            if (!Alive(m)) return false;
             Set(arr, addr, m);
+            curTracked = m;
             Healed++;
             if (_healLogged.Add(what + m.name)) ClassicSlimesMod.Log.Msg($"[faces] healed {what} slot ({(cur == IntPtr.Zero ? "empty" : "destroyed material")}) -> {m.name}");
             return true;
         }
 
-        static void Remap(IntPtr arr, IntPtr addr, Func<Material, Material> fn, Dictionary<IntPtr, Material> cache)
+        static bool Heal(IntPtr arr, IntPtr addr, Material src, ref Material curTracked, Func<Material, Material> fn, Dictionary<IntPtr, (Material Mat, IntPtr Ptr)> cache, string what)
         {
-            if (fn == null) return;
-            var p = *(IntPtr*)addr;
-            if (p == IntPtr.Zero) return;
-            if (!cache.TryGetValue(p, out var nm))
+            var cur = *(IntPtr*)addr;
+            // Fast zero-alloc check: if slot pointer matches our live tracked Material, nothing to do
+            if (cur != IntPtr.Zero && Alive(curTracked) && curTracked.Pointer == cur) return false;
+            // Intentionally empty slot (e.g. stock empty mouth) with no source material
+            if (cur == IntPtr.Zero && !Alive(src)) return false;
+            if (cur != IntPtr.Zero)
             {
-                try { nm = fn(new Material(p)); } catch (Exception ex) { ClassicSlimesMod.Log.Warning("[faces] remap: " + ex.Message); nm = null; }
-                cache[p] = nm;
+                var live = M(cur);
+                if (Alive(live)) { curTracked = live; return false; }
             }
-            if (nm != null) { Mat.Track(nm); Protected.Add(nm.Pointer); Set(arr, addr, nm); }
+            Material m = null;
+            if (Alive(src))
+            {
+                IntPtr srcPtr = src.Pointer;
+                if (cache.TryGetValue(srcPtr, out var entry))
+                {
+                    if (Alive(entry.Mat)) m = entry.Mat;
+                    else
+                    {
+                        if (entry.Ptr != IntPtr.Zero) Protected.Remove(entry.Ptr);
+                        cache.Remove(srcPtr);
+                    }
+                }
+                if (m == null)
+                {
+                    try { m = fn != null ? fn(src) : src; } catch (Exception ex) { ClassicSlimesMod.Log.Warning("[faces] heal: " + ex.Message); }
+                    if (Alive(m) && fn != null)
+                    {
+                        cache[srcPtr] = (m, m.Pointer);
+                        Mat.Track(m);
+                        Protected.Add(m.Pointer);
+                    }
+                }
+            }
+            if (!Alive(m)) return false;
+            Set(arr, addr, m);
+            curTracked = m;
+            Healed++;
+            if (_healLogged.Add(what + m.name)) ClassicSlimesMod.Log.Msg($"[faces] healed {what} slot ({(cur == IntPtr.Zero ? "empty" : "destroyed material")}) -> {m.name}");
+            return true;
+        }
+
+        static Material Remap(IntPtr arr, IntPtr addr, Material src, Func<Material, Material> fn, Dictionary<IntPtr, (Material Mat, IntPtr Ptr)> cache)
+        {
+            if (!Alive(src)) return null;
+            if (fn == null) return src;
+            IntPtr p = src.Pointer;
+            if (!cache.TryGetValue(p, out var entry))
+            {
+                Material nm;
+                try { nm = fn(src); } catch (Exception ex) { ClassicSlimesMod.Log.Warning("[faces] remap: " + ex.Message); nm = null; }
+                entry = (nm, Alive(nm) ? nm.Pointer : IntPtr.Zero);
+                cache[p] = entry;
+            }
+            if (Alive(entry.Mat))
+            {
+                Mat.Track(entry.Mat);
+                Protected.Add(entry.Mat.Pointer);
+                Set(arr, addr, entry.Mat);
+                return entry.Mat;
+            }
+            return src;
         }
     }
 }

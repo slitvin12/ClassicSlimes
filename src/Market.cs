@@ -30,6 +30,12 @@ namespace ClassicSlimes
         }
         static readonly Dictionary<IntPtr, ArcSample> Arcs = new();
 
+        internal static void ClearSession()
+        {
+            Arcs.Clear();
+            LastGrow = "not run";
+        }
+
         static void SampleArc(ArcSample arc, float x, out float z, out Quaternion rot)
         {
             int n = arc?.X != null ? arc.X.Length : 0;
@@ -48,10 +54,19 @@ namespace ClassicSlimes
             int i0 = k == 0 ? 0 : (k >= n - 2 ? n - 3 : (t < 0.5f ? k - 1 : k));
             int i1 = i0 + 1, i2 = i0 + 2;
             float x0 = arc.X[i0], x1 = arc.X[i1], x2 = arc.X[i2];
-            float l0 = (x - x1) * (x - x2) / ((x0 - x1) * (x0 - x2));
-            float l1 = (x - x0) * (x - x2) / ((x1 - x0) * (x1 - x2));
-            float l2 = (x - x0) * (x - x1) / ((x2 - x0) * (x2 - x1));
-            z = arc.Z[i0] * l0 + arc.Z[i1] * l1 + arc.Z[i2] * l2;
+            float d0 = (x0 - x1) * (x0 - x2);
+            float d1 = (x1 - x0) * (x1 - x2);
+            float d2 = (x2 - x0) * (x2 - x1);
+            if (Mathf.Abs(d0) <= 1e-4f || Mathf.Abs(d1) <= 1e-4f || Mathf.Abs(d2) <= 1e-4f)
+            {
+                z = Mathf.LerpUnclamped(arc.Z[k], arc.Z[k + 1], t);
+                return;
+            }
+            float l0 = (x - x1) * (x - x2) / d0;
+            float l1 = (x - x0) * (x - x2) / d1;
+            float l2 = (x - x0) * (x - x1) / d2;
+            float zInterp = arc.Z[i0] * l0 + arc.Z[i1] * l1 + arc.Z[i2] * l2;
+            z = float.IsFinite(zInterp) ? zInterp : Mathf.LerpUnclamped(arc.Z[k], arc.Z[k + 1], t);
         }
 
         internal static void ApplyArcAfterLayout(MarketUI ui)
@@ -163,6 +178,16 @@ namespace ClassicSlimes
             float firstRealX = origArcN > 0 ? (list[0].panel.GetComponent<RectTransform>()?.anchoredPosition.x ?? 0f) : 0f;
             float lastRealX = origArcN > 1 ? (list[origArcN - 1].panel.GetComponent<RectTransform>()?.anchoredPosition.x ?? 0f) : 0f;
             bool useRealX = origArcN >= 2 && Math.Abs(lastRealX - firstRealX) > 100f;
+            if (useRealX)
+            {
+                float prev = float.NegativeInfinity;
+                for (int k = 0; k < origArcN; k++)
+                {
+                    var rtP = list[k].panel.GetComponent<RectTransform>();
+                    if (rtP == null || rtP.anchoredPosition.x <= prev + 1f) { useRealX = false; break; }
+                    prev = rtP.anchoredPosition.x;
+                }
+            }
             for (int k = 0; k < origArcN; k++)
             {
                 var rtP = list[k].panel.GetComponent<RectTransform>();
@@ -367,6 +392,19 @@ namespace ClassicSlimes
             }
         }
 
+        internal static void ApplyBaseConfig(PlortEconomyDirector econ)
+        {
+            if (econ == null || econ._currValueMap == null) return;
+            foreach (var s in SlimeFactory.Specs)
+            {
+                if (s?.Plort == null || !econ._currValueMap.ContainsKey(s.Plort)) continue;
+                var entry = econ._currValueMap[s.Plort];
+                if (entry == null) continue;
+                entry.BaseValue = s.PlortValue;
+                entry.FullSaturation = s.PlortSaturation;
+            }
+        }
+
         /// <summary>
         /// Ensures classic plorts always use the rebalanced BaseValue/FullSaturation and recalibrates legacy saved
         /// prices from pre-1.4.0 saves (which used 2x-3x higher SR1 values and 6-9 saturation) on load so players
@@ -375,6 +413,11 @@ namespace ClassicSlimes
         internal static void SyncRebalancedPrices(PlortEconomyDirector econ, WorldModel worldModel, int day)
         {
             if (econ == null || econ._currValueMap == null) return;
+            float mAmp = U.Alive(econ._settings) ? econ._settings.MarketNoiseAmplitude : 0.3f;
+            float iAmp = U.Alive(econ._settings) ? econ._settings.IndivNoiseAmplitude : 0.3f;
+            // Vanilla max multiplier = 2.0 * (1 + MarketNoiseAmplitude) * (1 + IndivNoiseAmplitude) (~3.38x at 0.3/0.3).
+            // Add 5% headroom so legitimate vanilla price peaks are never falsely recalibrated.
+            float maxMult = 2f * (1f + Mathf.Max(0f, mAmp)) * (1f + Mathf.Max(0f, iAmp)) * 1.05f;
             int recalibrated = 0;
             foreach (var s in SlimeFactory.Specs)
             {
@@ -388,15 +431,19 @@ namespace ClassicSlimes
                 if (worldModel.marketSaturation != null && !worldModel.marketSaturation.ContainsKey(s.Plort))
                     worldModel.marketSaturation[s.Plort] = s.PlortSaturation * 0.5f;
 
-                float target = econ.GetTargetValue(worldModel, s.Plort, s.PlortValue, s.PlortSaturation, day);
-                if (target > 0f && (entry.CurrValue > target * 1.65f || entry.PrevValue > target * 1.85f))
+                float maxNormal = s.PlortValue * maxMult;
+                if (maxNormal > 0f && (entry.CurrValue > maxNormal || entry.PrevValue > maxNormal))
                 {
-                    float prevTarget = econ.GetTargetValue(worldModel, s.Plort, s.PlortValue, s.PlortSaturation, Math.Max(0, day - 1));
-                    entry.CurrValue = target;
-                    entry.PrevValue = prevTarget;
-                    if (worldModel.currentDayPlortValues != null) worldModel.currentDayPlortValues[s.Plort] = target;
-                    if (worldModel.previousDayPlortValues != null) worldModel.previousDayPlortValues[s.Plort] = prevTarget;
-                    recalibrated++;
+                    float target = econ.GetTargetValue(worldModel, s.Plort, s.PlortValue, s.PlortSaturation, day);
+                    if (target > 0f)
+                    {
+                        float prevTarget = econ.GetTargetValue(worldModel, s.Plort, s.PlortValue, s.PlortSaturation, Math.Max(0, day - 1));
+                        entry.CurrValue = target;
+                        entry.PrevValue = prevTarget;
+                        if (worldModel.currentDayPlortValues != null) worldModel.currentDayPlortValues[s.Plort] = target;
+                        if (worldModel.previousDayPlortValues != null) worldModel.previousDayPlortValues[s.Plort] = prevTarget;
+                        recalibrated++;
+                    }
                 }
             }
             if (recalibrated > 0)
@@ -409,10 +456,32 @@ namespace ClassicSlimes
         [HarmonyPatch(typeof(PlortEconomyDirector), nameof(PlortEconomyDirector.ResetPrices))]
         static class RebalanceSavePatch
         {
+            static void Prefix(PlortEconomyDirector __instance)
+            {
+                try { ApplyBaseConfig(__instance); }
+                catch { }
+            }
+
             static void Postfix(PlortEconomyDirector __instance, WorldModel worldModel, int day)
             {
                 try { SyncRebalancedPrices(__instance, worldModel, day); }
                 catch (Exception e) { MelonLoader.MelonLogger.Warning("[ClassicSlimes] market rebalance sync: " + e.Message); }
+            }
+        }
+
+        [HarmonyPatch(typeof(PlortEconomyDirector), nameof(PlortEconomyDirector.SetModel))]
+        static class RebalanceSetModelPatch
+        {
+            static void Postfix(PlortEconomyDirector __instance, WorldModel model)
+            {
+                try
+                {
+                    ApplyBaseConfig(__instance);
+                    var sc = SceneContext.Instance;
+                    int day = U.Alive(sc) && U.Alive(sc.TimeDirector) ? sc.TimeDirector.CurrDay() : 1;
+                    SyncRebalancedPrices(__instance, model, Math.Max(1, day));
+                }
+                catch (Exception e) { MelonLoader.MelonLogger.Warning("[ClassicSlimes] market SetModel sync: " + e.Message); }
             }
         }
 

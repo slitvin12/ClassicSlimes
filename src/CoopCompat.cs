@@ -22,8 +22,9 @@ namespace ClassicSlimes
         const float LycoreiaLeaderRange = 118f;
 
         static float _nextProbe, _nextPoll;
-        static bool _bound, _hasLycoreia, _hasSr2mp, _apiRegistered;
+        static bool _bound, _probedNoCoop, _hasLycoreia, _hasSr2mp, _apiRegistered;
         static bool _isCoop, _isHost, _isGuest;
+        static int _lastLycoreiaPollFrame = -1;
 
         // Role, session & UI state delegates (compiled once in Probe, zero per-call boxing)
         static Func<bool> _fnHost, _fnClient, _fnClientConnecting, _fnModIsGuest, _fnDirectLaunchJoining;
@@ -135,24 +136,41 @@ namespace ClassicSlimes
             }
         }
 
-        /// <summary>Clears the 0.25s role cache on Main Menu transitions / session teardown so stale role state never leaks.</summary>
+        /// <summary>Clears the role cache on Main Menu transitions / session teardown so stale role state never leaks.</summary>
         public static void ClearSession()
         {
             _nextPoll = 0f;
+            _lastLycoreiaPollFrame = -1;
             _isHost = _isGuest = _isCoop = false;
+            if (_hasSr2mp) _fnAnnounce = null;
         }
 
         static void Poll()
         {
-            float now = Time.unscaledTime;
-            if (!_bound && (now >= _nextProbe || _nextProbe - now > 10f))
+            if (!_bound)
             {
-                _nextProbe = now + 5f;
-                try { Probe(); } catch { }
+                if (_probedNoCoop) return;
+                float nowP = Time.unscaledTime;
+                if (nowP >= _nextProbe || _nextProbe - nowP > 10f)
+                {
+                    _nextProbe = nowP + 5f;
+                    try { Probe(); } catch { }
+                    if (!_bound && !_hasLycoreia && !_hasSr2mp) _probedNoCoop = true;
+                }
+                if (!_bound) return;
             }
-            if (!_bound) return;
-            if (now < _nextPoll && _nextPoll - now <= 0.5f) return;
-            _nextPoll = now + 0.25f;
+            if (_hasLycoreia)
+            {
+                int f = Time.frameCount;
+                if (f == _lastLycoreiaPollFrame) return;
+                _lastLycoreiaPollFrame = f;
+            }
+            else
+            {
+                float now = Time.unscaledTime;
+                if (now < _nextPoll && _nextPoll - now <= 0.5f) return;
+                _nextPoll = now + 0.25f;
+            }
             try
             {
                 bool h = _fnHost != null && _fnHost();
@@ -541,9 +559,9 @@ namespace ClassicSlimes
         {
             Poll();
             if (!_isCoop) return rb == null || !rb.isKinematic;
-            if (rb == null || rb.WasCollected) return false;
+            if (!U.Alive(rb)) return false;
             var go = rb.gameObject;
-            if (go == null || go.WasCollected) return false;
+            if (!U.Alive(go)) return false;
             if (_fnActorLinkOf != null && _fnLinkLocallyOwned != null)
             {
                 try
@@ -562,7 +580,7 @@ namespace ClassicSlimes
         {
             Poll();
             if (!_isCoop) return true;
-            if (go == null || go.WasCollected) return false;
+            if (!U.Alive(go)) return false;
             if (_fnActorLinkOf != null && _fnLinkLocallyOwned != null)
             {
                 try
@@ -581,7 +599,7 @@ namespace ClassicSlimes
         public static bool IsNetworkRegistered(GameObject go)
         {
             Poll();
-            if (!_isCoop || go == null || go.WasCollected || _fnActorLinkOf == null) return false;
+            if (!_isCoop || !U.Alive(go) || _fnActorLinkOf == null) return false;
             try { return _fnActorLinkOf(go) != null; }
             catch { return false; }
         }
@@ -590,7 +608,7 @@ namespace ClassicSlimes
         public static bool IsHeldByRemotePlayer(GameObject go)
         {
             Poll();
-            if (!_isCoop || go == null || go.WasCollected || _fnActorLinkOf == null) return false;
+            if (!_isCoop || !U.Alive(go) || _fnActorLinkOf == null) return false;
             try
             {
                 var link = _fnActorLinkOf(go);
@@ -650,7 +668,7 @@ namespace ClassicSlimes
         public static void AnnounceSpawn(GameObject go)
         {
             Poll();
-            if (!_isCoop || go == null || go.WasCollected) return;
+            if (!_isCoop || !U.Alive(go)) return;
             if (IsApplyingNetworkState) return;
             if (_isGuest && !IsGuestSnapshotReady) return;
             if (IsNetworkRegistered(go)) return;
@@ -703,7 +721,7 @@ namespace ClassicSlimes
         /// </summary>
         public static void DestroySharedActor(GameObject go, string source, bool okForNonNetwork = false)
         {
-            if (go == null || go.WasCollected) return;
+            if (!U.Alive(go)) return;
             Poll();
 
             if (_isCoop && _hasLycoreia && _isGuest && _fnActorLinkOf != null && _fnLinkLocallyOwned != null && _fnLinkId != null && _fnRequestKill != null)
@@ -742,12 +760,12 @@ namespace ClassicSlimes
         /// </summary>
         public static void DestroyPhaseFruit(GameObject go)
         {
-            if (go == null || go.WasCollected) return;
+            if (!U.Alive(go)) return;
             if (IsHeldByRemotePlayer(go)) return;
             DestroySharedActor(go, "ClassicSlimes.LemonPhasor", false);
             try
             {
-                if (go != null && !go.WasCollected)
+                if (U.Alive(go))
                 {
                     var rc = go.GetComponent<ResourceCycle>();
                     if (rc != null && rc._model != null) rc._model.state = ResourceCycle.State.ROTTEN;
@@ -759,26 +777,31 @@ namespace ClassicSlimes
         /// <summary>True when held by the local player's vacpack (works on Host, predicted Guest, and ownership-transferred Guest; rejects remote-held actors).</summary>
         public static bool IsHeldByLocalVac(Vacuumable vac)
         {
-            if (vac == null || vac.WasCollected || !vac.IsHeld()) return false;
+            if (!U.Alive(vac) || !vac.IsHeld()) return false;
             Poll();
             if (!_isCoop) return true;
 
             try
             {
                 var go = vac.gameObject;
-                if (go == null || go.WasCollected) return false;
+                if (!U.Alive(go)) return false;
                 if (IsHeldByRemotePlayer(go)) return false;
 
-                var vi = SceneContext.Instance?.PlayerState?.VacuumItem;
+                var sc = SceneContext.Instance;
+                var ps = sc != null ? sc.PlayerState : null;
+                var vi = ps != null ? ps.VacuumItem : null;
                 if (vi == null)
                 {
                     var pl = U.Player;
-                    if (pl != null && !pl.WasCollected)
-                        vi = pl.GetComponent<PlayerItemController>()?._vacuumItem;
+                    if (U.Alive(pl))
+                    {
+                        var pic = pl.GetComponent<PlayerItemController>();
+                        if (pic != null) vi = pic._vacuumItem;
+                    }
                 }
                 if (vi == null) return false;
 
-                if (vi._held != null && !vi._held.WasCollected)
+                if (U.Alive(vi._held))
                     return vi._held.Pointer == go.Pointer;
                 if (vac.Size == VacuumableSize.LARGE) return false;
 
@@ -820,10 +843,11 @@ namespace ClassicSlimes
                 }
 
                 var r = _fnAvatarRoot != null ? _fnAvatarRoot(av) : null;
-                if (r != null && !r.WasCollected && r.activeInHierarchy)
+                if (U.Alive(r) && r.activeInHierarchy)
                 {
-                    var tr = (_fnAvatarTransform != null ? _fnAvatarTransform(av) : null) ?? r.transform;
-                    if (tr != null && !tr.WasCollected)
+                    var avTr = _fnAvatarTransform != null ? _fnAvatarTransform(av) : null;
+                    var tr = U.Alive(avTr) ? avTr : r.transform;
+                    if (U.Alive(tr))
                     {
                         var p = tr.position;
                         if (float.IsFinite(p.x) && float.IsFinite(p.y) && float.IsFinite(p.z))
@@ -840,7 +864,7 @@ namespace ClassicSlimes
                     var mp = _fnAvatarMapPos(av);
                     if (float.IsFinite(mp.x) && float.IsFinite(mp.y) && float.IsFinite(mp.z))
                     {
-                        root = (r != null && !r.WasCollected) ? r : null;
+                        root = U.Alive(r) ? r : null;
                         pos = mp;
                         return true;
                     }
@@ -854,7 +878,7 @@ namespace ClassicSlimes
         public static GameObject NearestPlayer(Vector3 pos, out Vector3 playerPos, out float dist)
         {
             var local = U.Player;
-            GameObject best = (local != null && !local.WasCollected) ? local : null;
+            GameObject best = U.Alive(local) ? local : null;
             if (best != null)
             {
                 playerPos = best.transform.position;
@@ -883,7 +907,7 @@ namespace ClassicSlimes
                         {
                             dist = d;
                             playerPos = rp;
-                            if (root != null) best = root;
+                            best = root;
                         }
                     }
                 }

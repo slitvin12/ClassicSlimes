@@ -28,23 +28,34 @@ namespace ClassicSlimes
         static int _depth;
         static float _since;
 
-        public static void Pause(string why)
+        public static bool Pause(string why)
         {
-            if (!Cfg.SafeGc.Value || _depth++ > 0) return;
+            if (!Cfg.SafeGc.Value) return false;
+            if (_depth > 0) { _depth++; return true; }
+            bool disabled = false;
             try
             {
                 // UnityEngine.Scripting.GarbageCollector.GCMode is stripped in SR2, so use the IL2CPP API directly.
                 IL2CPP.il2cpp_gc_collect(0);      // finish the running incremental cycle
                 IL2CPP.il2cpp_gc_disable();
+                disabled = true;
+                _depth = 1;
                 _since = Time.realtimeSinceStartup;
                 ClassicSlimesMod.Log.Msg($"[gc] paused (incremental GC: {Incremental()}): {why}");
+                return true;
             }
-            catch (Exception e) { _depth = 0; ClassicSlimesMod.Log.Warning("[gc] pause failed: " + e.Message); }
+            catch (Exception e)
+            {
+                _depth = 0;
+                if (disabled) { try { IL2CPP.il2cpp_gc_enable(); } catch { } }
+                ClassicSlimesMod.Log.Warning("[gc] pause failed: " + e.Message);
+                return false;
+            }
         }
 
         public static void Resume(string why)
         {
-            if (_depth == 0 || --_depth > 0) return;
+            if (_depth <= 0 || --_depth > 0) return;
             try
             {
                 IL2CPP.il2cpp_gc_enable();
@@ -64,9 +75,32 @@ namespace ClassicSlimes
 
         public static void Window(string why, Action a)
         {
-            Pause(why);
+            bool paused = Pause(why);
             try { a(); }
-            finally { Resume(why); }
+            finally { if (paused) Resume(why); }
+        }
+
+        /// <summary>Runs an action with IL2CPP GC unconditionally paused (for non-blittable value-type array writes containing GC refs).</summary>
+        public static void ForceWindow(Action a)
+        {
+            if (_depth > 0) { a(); return; }
+            bool disabled = false;
+            try
+            {
+                IL2CPP.il2cpp_gc_collect(0);
+                IL2CPP.il2cpp_gc_disable();
+                disabled = true;
+                _depth = 1;
+                a();
+            }
+            finally
+            {
+                if (disabled)
+                {
+                    _depth = 0;
+                    try { IL2CPP.il2cpp_gc_enable(); } catch { }
+                }
+            }
         }
 
         /// <summary>Builds an IL2CPP reference array storing every element through the GC write barrier.</summary>
@@ -75,12 +109,46 @@ namespace ClassicSlimes
             var arr = new Il2CppReferenceArray<T>(items.Count);
             if (IL2CPP.il2cpp_class_is_valuetype(Il2CppClassPointerStore<T>.NativeClassPtr))
             {
-                for (int i = 0; i < items.Count; i++) arr[i] = items[i];
+                ForceWindow(() =>
+                {
+                    for (int i = 0; i < items.Count; i++) arr[i] = items[i];
+                });
                 return arr;
             }
             IntPtr start = IntPtr.Add(arr.Pointer, 4 * IntPtr.Size);   // Il2CppObject (2 ptr) + bounds + max_length
             for (int i = 0; i < items.Count; i++)
-                IL2CPP.il2cpp_gc_wbarrier_set_field(arr.Pointer, IntPtr.Add(start, i * IntPtr.Size), items[i] == null ? IntPtr.Zero : items[i].Pointer);
+            {
+                var item = items[i];
+                IntPtr ptr = (ReferenceEquals(item, null) || item.WasCollected) ? IntPtr.Zero : item.Pointer;
+                IL2CPP.il2cpp_gc_wbarrier_set_field(arr.Pointer, IntPtr.Add(start, i * IntPtr.Size), ptr);
+            }
+            return arr;
+        }
+
+        /// <summary>Writes a single element into an Il2CppReferenceArray through the GC write barrier (or ForceWindow for value-type elements).</summary>
+        public static void Set<T>(Il2CppReferenceArray<T> arr, int index, T value) where T : Il2CppObjectBase
+        {
+            if (ReferenceEquals(arr, null) || arr.WasCollected || index < 0 || index >= arr.Length) return;
+            if (IL2CPP.il2cpp_class_is_valuetype(Il2CppClassPointerStore<T>.NativeClassPtr))
+            {
+                ForceWindow(() => arr[index] = value);
+                return;
+            }
+            IntPtr start = IntPtr.Add(arr.Pointer, 4 * IntPtr.Size);
+            IntPtr ptr = (ReferenceEquals(value, null) || value.WasCollected) ? IntPtr.Zero : value.Pointer;
+            IL2CPP.il2cpp_gc_wbarrier_set_field(arr.Pointer, IntPtr.Add(start, index * IntPtr.Size), ptr);
+        }
+
+        /// <summary>Builds an Il2CppStringArray storing every string element through the GC write barrier.</summary>
+        public static Il2CppStringArray Strings(IList<string> items)
+        {
+            var arr = new Il2CppStringArray(items.Count);
+            IntPtr start = IntPtr.Add(arr.Pointer, 4 * IntPtr.Size);
+            for (int i = 0; i < items.Count; i++)
+            {
+                IntPtr ptr = items[i] != null ? IL2CPP.ManagedStringToIl2Cpp(items[i]) : IntPtr.Zero;
+                IL2CPP.il2cpp_gc_wbarrier_set_field(arr.Pointer, IntPtr.Add(start, i * IntPtr.Size), ptr);
+            }
             return arr;
         }
     }
@@ -120,7 +188,7 @@ namespace ClassicSlimes
         // unloaded (scene change) the shader / texture objects it owned are destroyed and every clone that
         // references them renders as the magenta error shader. The keeper snapshots each clone while it is healthy
         // and re-binds a live shader / texture with the same name when the original dies.
-        sealed class Snap { public string Shader; public string[] Kw; public readonly Dictionary<string, string> Tex = new(); }
+        sealed class Snap { public string Shader; public int RenderQueue; public string[] Kw; public readonly Dictionary<string, string> Tex = new(); }
         static readonly List<Material> _made = new();
         static readonly HashSet<IntPtr> _madeSet = new();
         static readonly Dictionary<IntPtr, Snap> _snaps = new();
@@ -140,7 +208,7 @@ namespace ClassicSlimes
 
         static Snap Snapshot(Material m)
         {
-            var s = new Snap { Shader = m.shader.name };
+            var s = new Snap { Shader = m.shader.name, RenderQueue = m.renderQueue };
             var kw = m.shaderKeywords;
             if (kw != null) { s.Kw = new string[kw.Length]; for (int i = 0; i < kw.Length; i++) s.Kw[i] = kw[i]; }
             try
@@ -180,46 +248,58 @@ namespace ClassicSlimes
             Dictionary<string, Texture> texes = null;
             for (int i = _made.Count - 1; i >= 0; i--)
             {
-                var m = _made[i];
-                if ((object)m == null) { _made.RemoveAt(i); Destroyed++; continue; }
-                if (m == null)
+                try
                 {
-                    IntPtr ptr = IntPtr.Zero;
-                    try { ptr = m.Pointer; } catch { }
-                    string dn = null;
-                    if (ptr != IntPtr.Zero)
+                    var m = _made[i];
+                    if ((object)m == null) { _made.RemoveAt(i); Destroyed++; continue; }
+                    if (m.WasCollected || m == null)
                     {
-                        _names.TryGetValue(ptr, out dn);
-                        _madeSet.Remove(ptr);
-                        _snaps.Remove(ptr);
-                        _names.Remove(ptr);
+                        IntPtr ptr = IntPtr.Zero;
+                        try { if (!m.WasCollected) ptr = m.Pointer; } catch { }
+                        string dn = null;
+                        if (ptr != IntPtr.Zero)
+                        {
+                            _names.TryGetValue(ptr, out dn);
+                            _madeSet.Remove(ptr);
+                            _snaps.Remove(ptr);
+                            _names.Remove(ptr);
+                        }
+                        _made.RemoveAt(i); Destroyed++;
+                        ClassicSlimesMod.Log.Warning($"[mat] tracked material destroyed by the game: {dn ?? "?"} (t={Time.time:F1})");
+                        continue;
                     }
-                    _made.RemoveAt(i); Destroyed++;
-                    ClassicSlimesMod.Log.Warning($"[mat] tracked material destroyed by the game: {dn ?? "?"} (t={Time.time:F1})");
-                    continue;
-                }
-                _snaps.TryGetValue(m.Pointer, out var s);
-                var sh = m.shader;
-                if (Healthy(sh))
-                {
-                    if (s == null) { _snaps[m.Pointer] = Snapshot(m); continue; }
-                    if (s.Shader != sh.name) { _snaps[m.Pointer] = Snapshot(m); continue; } // changed on purpose
-                    foreach (var kv in s.Tex)
+                    _snaps.TryGetValue(m.Pointer, out var s);
+                    var sh = m.shader;
+                    if (Healthy(sh))
                     {
-                        if (m.GetTexture(kv.Key) != null) continue;
-                        texes ??= LiveTextures();
-                        if (texes.TryGetValue(kv.Value, out var nt)) { m.SetTexture(kv.Key, nt); Revived++; ClassicSlimesMod.Log.Msg($"[mat] re-bound texture {kv.Value} on {m.name}.{kv.Key}"); }
+                        if (s == null) { _snaps[m.Pointer] = Snapshot(m); continue; }
+                        if (s.Shader != sh.name) { _snaps[m.Pointer] = Snapshot(m); continue; } // changed on purpose
+                        foreach (var kv in s.Tex)
+                        {
+                            if (m.GetTexture(kv.Key) != null) continue;
+                            texes ??= LiveTextures();
+                            if (texes.TryGetValue(kv.Value, out var nt)) { m.SetTexture(kv.Key, nt); Revived++; ClassicSlimesMod.Log.Msg($"[mat] re-bound texture {kv.Value} on {m.name}.{kv.Key}"); }
+                        }
+                        continue;
                     }
-                    continue;
+                    if (s == null) continue;
+                    shaders ??= LiveShaders();
+                    if (shaders.TryGetValue(s.Shader, out var ns))
+                    {
+                        m.shader = ns;
+                        if (s.RenderQueue > 0) m.renderQueue = s.RenderQueue;
+                        if (s.Kw != null)
+                        {
+                            for (int k = 0; k < s.Kw.Length; k++)
+                                if (!string.IsNullOrEmpty(s.Kw[k])) m.EnableKeyword(s.Kw[k]);
+                        }
+                        Revived++;
+                        ClassicSlimesMod.Log.Msg($"[mat] re-bound shader {s.Shader} on {m.name} (rq={m.renderQueue})");
+                    }
                 }
-                if (s == null) continue;
-                shaders ??= LiveShaders();
-                if (shaders.TryGetValue(s.Shader, out var ns))
+                catch (Exception e)
                 {
-                    m.shader = ns;
-                    if (s.Kw != null) m.shaderKeywords = s.Kw;
-                    Revived++;
-                    ClassicSlimesMod.Log.Msg($"[mat] re-bound shader {s.Shader} on {m.name}");
+                    if (Diag.Enabled) ClassicSlimesMod.Log.Warning("[mat] tick item: " + e.Message);
                 }
             }
             try { Faces.Tick(); } catch (Exception e) { ClassicSlimesMod.Log.Warning("[faces] tick: " + e.Message); }
@@ -267,6 +347,8 @@ namespace ClassicSlimes
         /// <summary>Small horizontal colour ramp; replaces the rainbow lookup textures of SR2's radiant/aura shaders.</summary>
         public static Texture2D Ramp(string name, params Color[] stops)
         {
+            if (stops == null || stops.Length == 0) stops = new[] { Color.white, Color.white };
+            else if (stops.Length == 1) stops = new[] { stops[0], stops[0] };
             const int W = 64;
             var t = new Texture2D(W, 4, TextureFormat.RGBA32, false) { name = "ClassicSlimes_" + name, wrapMode = TextureWrapMode.Clamp, filterMode = FilterMode.Bilinear };
             t.hideFlags = HideFlags.DontUnloadUnusedAsset;
@@ -588,7 +670,8 @@ namespace ClassicSlimes
             if (amount <= 0) return false;
             var p = U.Player;
             if (p == null) return false;
-            var d = p.GetComponent<PlayerDamageable>() ?? p.GetComponentInChildren<PlayerDamageable>();
+            var d = p.GetComponent<PlayerDamageable>();
+            if (d == null) d = p.GetComponentInChildren<PlayerDamageable>();
             if (d == null) return false;
             try
             {
@@ -605,6 +688,9 @@ namespace ClassicSlimes
         public static readonly int GroundMask = Physics.DefaultRaycastLayers & ~((1 << 2) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 15));
         public const int SlimeMask = 1 << 15;
         public static readonly System.Random Rng = new();
+
+        /// <summary>IL2CPP-safe liveness check for any UnityEngine.Object: checks ReferenceEquals and WasCollected BEFORE Unity's overloaded != null.</summary>
+        public static bool Alive(Object o) => !ReferenceEquals(o, null) && !o.WasCollected && o != null;
 
         public static GameObject Player => SceneContext.Instance != null ? SceneContext.Instance.Player : null;
 

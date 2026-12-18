@@ -1,11 +1,17 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
 using System.Linq;
+using System.Text;
+using System.Text.Json;
 using HarmonyLib;
 using Il2Cpp;
 using Il2CppMonomiPark.SlimeRancher;
+using Il2CppMonomiPark.SlimeRancher.DataModel;
 using Il2CppMonomiPark.SlimeRancher.Persist;
 using Il2CppMonomiPark.SlimeRancher.Regions;
+using Il2CppMonomiPark.SlimeRancher.SceneManagement;
 using Il2CppMonomiPark.SlimeRancher.Slime;
 using Il2CppMonomiPark.SlimeRancher.Slime.SquashWobble;
 using UnityEngine;
@@ -114,7 +120,18 @@ namespace ClassicSlimes
             _plortsTrimmed = 0;
             _seaFallCleaned = 0;
             _lastSaveCleanFrame = -1;
+            _cachedHostSceneGroup = null;
         }
+
+        internal static void ClearSession()
+        {
+            _relocatedRestoredForSave = "";
+            _relocatedFileLoaded = false;
+            _relocatedIoFailed = false;
+            _relocatedBySave.Clear();
+        }
+
+        internal static void ResetRelocatedRestoreFlag() => _relocatedRestoredForSave = "";
 
         /// <summary>Respawns wild island slimes &amp; grove foods while preserving all registered Quicksilver boost gates.</summary>
         public static void RespawnWildActorsOnly()
@@ -1260,16 +1277,31 @@ namespace ClassicSlimes
             for (int i = _actors.Count - 1; i >= 0; i--)
             {
                 var a = _actors[i];
-                _actorPtrs.Remove(a.Ptr);
-                _actors.RemoveAt(i);
-                if (a.Go == null) continue;
-                // ALWAYS check off-island/held even when a.Hibernated is true (protects Beatrix's Conservatory ranch slimes!)
+                if (IsDead(a.Go))
+                {
+                    _actorPtrs.Remove(a.Ptr);
+                    _actors.RemoveAt(i);
+                    continue;
+                }
+                // ALWAYS check off-island/held FIRST even when a.Hibernated is true (protects Beatrix's Conservatory ranch slimes!)
                 if (IsHeldOrOffIsland(a.Go))
                 {
+                    _actorPtrs.Remove(a.Ptr);
+                    _actors.RemoveAt(i);
                     if (a.Hibernated) SetActorHibernated(a, false);
                     RestoreNativeHibernation(a.Go);
                     continue;
                 }
+                // Protect active-sector rare Radiant classic slimes on background autosave so Beatrix never sees a visible Radiant vanish!
+                // Far-end hibernated wild Radiants are still cleaned so they are never exported to the Conservatory pad.
+                if (includeStrayInsideIsland && !a.Hibernated)
+                {
+                    bool isRad = false;
+                    try { var sr = a.Go.GetComponent<Il2CppMonomiPark.SlimeRancher.Slime.SlimeRadiant>(); isRad = U.Alive(sr) && sr.IsRadiant; } catch { }
+                    if (isRad) continue;
+                }
+                _actorPtrs.Remove(a.Ptr);
+                _actors.RemoveAt(i);
                 destroyed.Add(a.Go.Pointer);
                 SafeDestroyActor(a.Go, "ClassicSlimes.IslandSaveClean", true);
                 removed++;
@@ -1283,17 +1315,32 @@ namespace ClassicSlimes
                     var gm = sc != null ? sc.GameModel : null;
                     var liveModels = gm != null ? gm.AllActors() : null;
 
-                    // Include inactive/hibernated actors so distant wild plorts/slimes/foods inside the island are 100% cleaned
+                    // Only clean stray wild plorts and stray non-radiant classic-only wild largos inside the island.
+                    // Never destroy player-brought pure classic slimes, vanilla-classic largos, hens, toys, resources, or any Radiant slime!
                     foreach (var ia in Object.FindObjectsOfType<IdentifiableActor>(true))
                     {
-                        if (ia == null || ia.identType == null || ia.identType.IsPlayer) continue;
+                        if (!U.Alive(ia) || !U.Alive(ia.identType) || ia.identType.IsPlayer) continue;
                         var go = ia.gameObject;
-                        if (go == null || !go.scene.IsValid()) continue;
-                        if (!destroyed.Add(go.Pointer)) continue;
+                        if (IsDead(go) || !go.scene.IsValid()) continue;
                         if (IsHeldOrOffIsland(go)) continue;
+                        if (destroyed.Contains(go.Pointer)) continue;
+                        bool isWildPlort = ia.identType.IsPlort;
+                        bool isUntrackedWildClassicLargo = false;
+                        if (!isWildPlort)
+                        {
+                            var sd = ia.identType.TryCast<SlimeDefinition>();
+                            if (U.Alive(sd) && IsWildClassicOnlyLargo(sd))
+                            {
+                                bool isRad = false;
+                                try { var sr = go.GetComponent<Il2CppMonomiPark.SlimeRancher.Slime.SlimeRadiant>(); isRad = U.Alive(sr) && sr.IsRadiant; } catch { }
+                                isUntrackedWildClassicLargo = !isRad;
+                            }
+                        }
+                        if (!isWildPlort && !isUntrackedWildClassicLargo) continue;
                         // Skip actors already removed from GameModel earlier this frame (e.g. by ClassicIslandGroves.CleanupForSave)
                         if (liveModels != null && ia._model != null && !liveModels.ContainsKey(ia._model.actorId))
                             continue;
+                        destroyed.Add(go.Pointer);
                         SafeDestroyActor(go, "ClassicSlimes.IslandSaveClean", true);
                         removed++;
                     }
@@ -1306,49 +1353,313 @@ namespace ClassicSlimes
         }
 
         /// <summary>
-        /// Post-PullActors save-safety net (B-03): if Beatrix was holding an actor on her Vacpack nozzle while standing
-        /// on Classic Island when autosave fired, rewrite ONLY its serialized ActorDataV04 position to Beatrix's safe
-        /// Conservatory Portal pad (strictly scoped to ConservatoryFields's SceneGroup persistence ID so other zones
-        /// are never touched!) without disturbing live gameplay!
+        /// Post-PullActors save-safety net (B-03): if any actor remains on Classic Island when autosave fires
+        /// (e.g. Beatrix's held/dropped items or an active Radiant slime), rewrite ONLY its serialized ActorDataV04
+        /// position to Beatrix's safe Conservatory Portal pad (strictly scoped to ConservatoryFields's SceneGroup)
+        /// while recording its island local position in UserData/ClassicSlimes/island_actors_state.json so reloading
+        /// with the mod restores it back onto Classic Island without disturbing uninstall safety.
         /// </summary>
+        static SceneGroup _cachedHostSceneGroup;
+
+        const string IslandActorsFileName = "island_actors_state.json";
+        const int IslandActorsSchemaVersion = 1;
+        sealed class RelocatedActorEntry
+        {
+            public long ActorId;
+            public float LocalX, LocalY, LocalZ;
+        }
+        static readonly Dictionary<string, List<RelocatedActorEntry>> _relocatedBySave = new(StringComparer.OrdinalIgnoreCase);
+        static bool _relocatedFileLoaded;
+        static bool _relocatedIoFailed;
+        static string _relocatedRestoredForSave = "";
+
+        static string IslandActorsFilePath => Path.Combine(Diag.Dir, IslandActorsFileName);
+
+        static void LoadRelocatedActorsFile(bool forceReload)
+        {
+            if (_relocatedFileLoaded && !forceReload) return;
+            _relocatedFileLoaded = true;
+            _relocatedIoFailed = false;
+            _relocatedBySave.Clear();
+            try
+            {
+                string path = IslandActorsFilePath;
+                if (!File.Exists(path)) return;
+                string json = File.ReadAllText(path, Encoding.UTF8);
+                if (string.IsNullOrWhiteSpace(json)) return;
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object) return;
+                if (!root.TryGetProperty("saves", out var savesEl) || savesEl.ValueKind != JsonValueKind.Object) return;
+                foreach (var prop in savesEl.EnumerateObject())
+                {
+                    if (prop.Value.ValueKind != JsonValueKind.Array) continue;
+                    var list = new List<RelocatedActorEntry>();
+                    foreach (var el in prop.Value.EnumerateArray())
+                    {
+                        if (el.ValueKind != JsonValueKind.Object) continue;
+                        if (!el.TryGetProperty("id", out var idEl) || !idEl.TryGetInt64(out long aid)) continue;
+                        float lx = el.TryGetProperty("lx", out var lxEl) && lxEl.TryGetSingle(out float v1) ? v1 : 0f;
+                        float ly = el.TryGetProperty("ly", out var lyEl) && lyEl.TryGetSingle(out float v2) ? v2 : 0f;
+                        float lz = el.TryGetProperty("lz", out var lzEl) && lzEl.TryGetSingle(out float v3) ? v3 : 0f;
+                        list.Add(new RelocatedActorEntry { ActorId = aid, LocalX = lx, LocalY = ly, LocalZ = lz });
+                    }
+                    if (list.Count > 0)
+                        _relocatedBySave[prop.Name] = list;
+                }
+            }
+            catch (Exception e)
+            {
+                _relocatedIoFailed = true;
+                ClassicSlimesMod.Log.Warning("[island] island_actors_state load failed: " + e.Message);
+            }
+        }
+
+        static void SaveRelocatedActorsFile()
+        {
+            if (_relocatedIoFailed) return;
+            try
+            {
+                Directory.CreateDirectory(Diag.Dir);
+                var ic = CultureInfo.InvariantCulture;
+                var sb = new StringBuilder(1024);
+                sb.Append("{\"version\":").Append(IslandActorsSchemaVersion).Append(",\"saves\":{");
+                bool firstSave = true;
+                foreach (var kv in _relocatedBySave)
+                {
+                    if (kv.Value == null || kv.Value.Count == 0) continue;
+                    if (!firstSave) sb.Append(',');
+                    firstSave = false;
+                    sb.Append('"').Append(kv.Key.Replace("\\", "\\\\").Replace("\"", "\\\"")).Append("\":[");
+                    for (int i = 0; i < kv.Value.Count; i++)
+                    {
+                        var e = kv.Value[i];
+                        if (i > 0) sb.Append(',');
+                        sb.Append("{\"id\":").Append(e.ActorId)
+                          .Append(",\"lx\":").Append(e.LocalX.ToString("0.###", ic))
+                          .Append(",\"ly\":").Append(e.LocalY.ToString("0.###", ic))
+                          .Append(",\"lz\":").Append(e.LocalZ.ToString("0.###", ic)).Append('}');
+                    }
+                    sb.Append(']');
+                }
+                sb.Append("}}");
+                string path = IslandActorsFilePath;
+                string tmp = path + ".tmp";
+                File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
+                if (File.Exists(path)) File.Delete(path);
+                File.Move(tmp, path);
+            }
+            catch (Exception e)
+            {
+                ClassicSlimesMod.Log.Warning("[island] island_actors_state save failed: " + e.Message);
+            }
+        }
+
+        static bool IsWildClassicOnlyLargo(SlimeDefinition sd)
+        {
+            if (!U.Alive(sd) || !sd.IsLargo || sd.BaseSlimes == null || sd.BaseSlimes.Length == 0) return false;
+            for (int i = 0; i < sd.BaseSlimes.Length; i++)
+            {
+                var b = sd.BaseSlimes[i];
+                if (!U.Alive(b)) return false;
+                bool isClassic = false;
+                foreach (var s in SlimeFactory.Specs)
+                {
+                    if (s != null && U.Alive(s.Def) && s.Def.Pointer == b.Pointer) { isClassic = true; break; }
+                }
+                if (!isClassic) return false;
+            }
+            return true;
+        }
+
+        static int ResolveHostSceneGroupPersistenceId(ISaveReferenceTranslation saveReferenceTranslation)
+        {
+            int TryId(SceneGroup sg)
+            {
+                if (!U.Alive(sg)) return -1;
+                if (!string.Equals(sg.name, ClassicIsland.HostSceneGroup, StringComparison.OrdinalIgnoreCase)) return -1;
+                try
+                {
+                    int id = saveReferenceTranslation.GetPersistenceId(sg);
+                    if (id >= 0) { _cachedHostSceneGroup = sg; return id; }
+                }
+                catch { }
+                return -1;
+            }
+
+            try
+            {
+                var loader = SystemContext.Instance != null ? SystemContext.Instance.SceneLoader : null;
+                var cur = loader != null ? loader.CurrentSceneGroup : null;
+                int id = TryId(cur);
+                if (id >= 0) return id;
+            }
+            catch { }
+
+            if (U.Alive(_cachedHostSceneGroup))
+            {
+                int id = TryId(_cachedHostSceneGroup);
+                if (id >= 0) return id;
+            }
+
+            try
+            {
+                foreach (var sg in Resources.FindObjectsOfTypeAll<SceneGroup>())
+                {
+                    int id = TryId(sg);
+                    if (id >= 0) return id;
+                }
+            }
+            catch { }
+
+            return -1;
+        }
+
         internal static void RelocateSavedIslandActors(Il2CppSystem.Collections.Generic.List<ActorDataV04> actors, ISaveReferenceTranslation saveReferenceTranslation)
         {
             try
             {
-                if (CoopCompat.IsCoopClient || !ClassicIsland.IsIslandEnabled || !ClassicIsland.IsInHostGroup() || actors == null || actors.Count == 0) return;
+                if (CoopCompat.IsCoopClient || !ClassicIsland.IsIslandEnabled || actors == null || actors.Count == 0 || saveReferenceTranslation == null) return;
 
-                int hostGroupId = -1;
-                if (saveReferenceTranslation != null)
-                {
-                    var sc = SystemContext.Instance;
-                    var loader = sc != null ? sc.SceneLoader : null;
-                    var curSg = loader != null ? loader.CurrentSceneGroup : null;
-                    if (curSg != null && string.Equals(curSg.name, ClassicIsland.HostSceneGroup, StringComparison.OrdinalIgnoreCase))
-                        hostGroupId = saveReferenceTranslation.GetPersistenceId(curSg);
-                }
+                int hostGroupId = ResolveHostSceneGroupPersistenceId(saveReferenceTranslation);
                 if (hostGroupId < 0) return;
 
                 var fwd = Quaternion.Euler(0f, ClassicIsland.SafeConservatoryReturnYaw, 0f) * Vector3.forward;
                 var safeBase = ClassicIsland.SafeConservatoryReturnPos + fwd * 1.3f + Vector3.up * 0.55f;
 
+                List<RelocatedActorEntry> entries = null;
                 int relocated = 0;
                 for (int i = 0; i < actors.Count; i++)
                 {
                     var ad = actors[i];
                     if (ad == null || ad.Pos == null || ad.SceneGroup != hostGroupId) continue;
-                    if (!ClassicIsland.IsInOffshoreZone(ad.Pos.Value)) continue;
+                    Vector3 origPos = ad.Pos.Value;
+                    if (!ClassicIsland.IsInOffshoreZone(origPos)) continue;
+
+                    Vector3 lp = origPos - ClassicIsland.IslandOrigin;
+                    entries ??= new List<RelocatedActorEntry>();
+                    entries.Add(new RelocatedActorEntry { ActorId = ad.ActorId, LocalX = lp.x, LocalY = lp.y, LocalZ = lp.z });
 
                     float ox = ((relocated % 3) - 1) * 0.30f;
                     float oz = (relocated / 3) * 0.30f;
                     ad.Pos.Value = safeBase + new Vector3(ox, 0f, oz);
                     relocated++;
                 }
+
+                string saveKey = ClassicRadiantSidecar.GetActiveSaveKey();
+                if (!string.IsNullOrEmpty(saveKey))
+                {
+                    LoadRelocatedActorsFile(false);
+                    if (!_relocatedIoFailed)
+                    {
+                        if (entries != null && entries.Count > 0)
+                        {
+                            _relocatedBySave[saveKey] = entries;
+                            _relocatedRestoredForSave = saveKey;
+                            SaveRelocatedActorsFile();
+                        }
+                        else if (ClassicIsland.Built
+                            && string.Equals(_relocatedRestoredForSave, saveKey, StringComparison.OrdinalIgnoreCase)
+                            && _relocatedBySave.Remove(saveKey))
+                        {
+                            SaveRelocatedActorsFile();
+                        }
+                    }
+                }
+
                 if (relocated > 0)
-                    ClassicSlimesMod.Log.Msg($"[island] save-safety: relocated {relocated} held island actor(s) to Conservatory portal pad");
+                    ClassicSlimesMod.Log.Msg($"[island] save-safety: relocated {relocated} island actor(s) to Conservatory portal pad");
             }
             catch (Exception e)
             {
                 ClassicSlimesMod.Log.Warning("[island] PullActors held-relocate: " + e.Message);
+            }
+        }
+
+        internal static void RestoreRelocatedIslandActors()
+        {
+            try
+            {
+                if (CoopCompat.IsCoopClient || !ClassicIsland.IsIslandEnabled || !ClassicIsland.Built) return;
+                string saveKey = ClassicRadiantSidecar.GetActiveSaveKey();
+                if (string.IsNullOrEmpty(saveKey) || string.Equals(_relocatedRestoredForSave, saveKey, StringComparison.OrdinalIgnoreCase))
+                    return;
+
+                LoadRelocatedActorsFile(true);
+                _relocatedRestoredForSave = saveKey;
+                if (!_relocatedBySave.TryGetValue(saveKey, out var entries) || entries == null || entries.Count == 0)
+                    return;
+
+                var sc = SceneContext.Instance;
+                var gm = sc != null ? sc.GameModel : null;
+                var allActors = gm != null ? gm.AllActors() : null;
+                if (allActors == null) return;
+
+                var fwd = Quaternion.Euler(0f, ClassicIsland.SafeConservatoryReturnYaw, 0f) * Vector3.forward;
+                var safeBase = ClassicIsland.SafeConservatoryReturnPos + fwd * 1.3f + Vector3.up * 0.55f;
+
+                int restored = 0;
+                for (int i = 0; i < entries.Count; i++)
+                {
+                    var e = entries[i];
+                    var aid = new ActorId(e.ActorId);
+                    if (!allActors.TryGetValue(aid, out var model) || model == null) continue;
+                    // Only restore actors still sitting near the Conservatory portal pad (not moved elsewhere in vanilla)
+                    Vector3 curPos = U.Alive(model.Transform) ? model.Transform.position : model.lastPosition;
+                    if ((curPos - safeBase).sqrMagnitude > 10f * 10f) continue;
+
+                    Vector3 targetPos = ClassicIsland.IslandOrigin + new Vector3(e.LocalX, e.LocalY, e.LocalZ);
+                    if (!ClassicIsland.IsInOffshoreZone(targetPos)) continue;
+                    if (U.Alive(ClassicIsland.TerrainCollider))
+                    {
+                        var ray = new Ray(new Vector3(targetPos.x, targetPos.y + 40f, targetPos.z), Vector3.down);
+                        if (ClassicIsland.TerrainCollider.Raycast(ray, out var thit, 120f))
+                            targetPos.y = Mathf.Max(targetPos.y, thit.point.y + 0.35f);
+                    }
+
+                    model.lastPosition = targetPos;
+                    var tr = model.Transform;
+                    if (U.Alive(tr))
+                    {
+                        var go = tr.gameObject;
+                        var rm = go.GetComponent<RegionMember>();
+                        if (U.Alive(rm) && rm._hibernating)
+                        {
+                            try { rm.Unhibernate(); } catch { }
+                            if (!go.activeSelf) go.SetActive(true);
+                        }
+                        tr.position = targetPos;
+                        var rb = tr.GetComponent<Rigidbody>();
+                        if (U.Alive(rb))
+                        {
+                            rb.position = targetPos;
+                            if (!rb.isKinematic)
+                            {
+                                rb.linearVelocity = Vector3.zero;
+                                rb.angularVelocity = Vector3.zero;
+                            }
+                        }
+                        if (U.Alive(rm))
+                        {
+                            try
+                            {
+                                rm.UpdateRegionMembership(true, new Vector4(targetPos.x, targetPos.y, targetPos.z, 0f));
+                                if (rm._hibernating) rm.Unhibernate();
+                            }
+                            catch { }
+                            if (!go.activeSelf) go.SetActive(true);
+                        }
+                        RefreshSquashWobbleRenderers(go);
+                    }
+                    restored++;
+                }
+
+                if (restored > 0)
+                    ClassicSlimesMod.Log.Msg($"[island] save-resume: restored {restored} island actor(s) back onto Classic Island");
+            }
+            catch (Exception e)
+            {
+                ClassicSlimesMod.Log.Warning("[island] RestoreRelocatedIslandActors: " + e.Message);
             }
         }
 
@@ -1380,7 +1691,7 @@ namespace ClassicSlimes
                             for (int j = list.Count - 1; j >= 0; j--)
                             {
                                 var r = list[j];
-                                if (r == null || r.WasCollected)
+                                if (!U.Alive(r))
                                 {
                                     list.RemoveAt(j);
                                     needsConfirm = true;
@@ -1398,7 +1709,7 @@ namespace ClassicSlimes
                                 for (int j = list.Count - 1; j >= 0; j--)
                                 {
                                     var r = list[j];
-                                    if (r == null || r.WasCollected) list.RemoveAt(j);
+                                    if (!U.Alive(r)) list.RemoveAt(j);
                                 }
                             }
                         }
@@ -1431,7 +1742,7 @@ namespace ClassicSlimes
                                 for (int j = list.Count - 1; j >= 0; j--)
                                 {
                                     var r = list[j];
-                                    if (r == null || r.WasCollected) list.RemoveAt(j);
+                                    if (!U.Alive(r)) list.RemoveAt(j);
                                 }
                             }
                             sw.ClearGlobalArrayIndex();
@@ -1455,7 +1766,7 @@ namespace ClassicSlimes
             try
             {
                 var vac = go.GetComponent<Vacuumable>();
-                if (vac != null && (vac.IsHeld() || vac.IsCaptive())) return true;
+                if (vac != null && (vac.IsHeld() || vac.IsCaptive() || vac.IsLaunched() || vac.Pending)) return true;
             }
             catch { }
             return !ClassicIsland.IsOnIsland(go.transform.position);

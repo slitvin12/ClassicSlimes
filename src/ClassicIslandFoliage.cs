@@ -848,7 +848,7 @@ namespace ClassicSlimes
             _waypostLocals.Clear();
 
             byte[] bytes = Res.Bytes("classic_island_manifest.json");
-            if (bytes == null)
+            if (bytes == null && Diag.Enabled)
             {
                 try
                 {

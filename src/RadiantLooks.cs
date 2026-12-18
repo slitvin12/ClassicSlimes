@@ -106,13 +106,32 @@ namespace ClassicSlimes
             PediaArt.RegisterPersistence();
         }
 
+        static IntPtr _lastUnlockProviderDirPtr;
+        static int _lastUnlockProviderCount;
+
+        internal static void ClearSession()
+        {
+            _lastUnlockProviderDirPtr = IntPtr.Zero;
+            _lastUnlockProviderCount = 0;
+        }
+
+        internal static void RetryRadiantPediaRegistrationIfNeeded()
+        {
+            if (Available && _builtPediaSpecs.Count > 0 && PediaArt.RadiantBySlime.Count < _builtPediaSpecs.Count)
+                RegisterRadiantPediaEntries();
+        }
+
         public static void EnsureRadiantUnlockProviders()
         {
             if (PediaArt.RadiantBySlime.Count == 0) return;
-            var pd = SceneContext.Instance?.PediaDirector;
-            if (pd == null) return;
+            var sc = SceneContext.Instance;
+            var pd = U.Alive(sc) ? sc.PediaDirector : null;
+            if (!U.Alive(pd)) return;
+            if (pd.Pointer == _lastUnlockProviderDirPtr && PediaArt.RadiantBySlime.Count == _lastUnlockProviderCount) return;
             var provider = pd.TryCast<Il2CppMonomiPark.SlimeRancher.Pedia.IUnlockInfoProvider>();
             if (provider == null) return;
+            _lastUnlockProviderDirPtr = pd.Pointer;
+            _lastUnlockProviderCount = PediaArt.RadiantBySlime.Count;
             foreach (var kv in PediaArt.RadiantBySlime)
             {
                 var re = kv.Value;
@@ -123,6 +142,7 @@ namespace ClassicSlimes
 
         public static void EnsureRadiantPediaCategory()
         {
+            RetryRadiantPediaRegistrationIfNeeded();
             if (PediaArt.RadiantBySlime.Count == 0) return;
             EnsureRadiantUnlockProviders();
             if (_radCategory == null)
@@ -442,20 +462,17 @@ namespace ClassicSlimes
             radApp._structures = Gc.Array(list);
 
             def.RadiantBase = radApp;
+            // Vanilla SR2 1.3.0 keeps [defaultApp, radApp] in AppearancesDefault (GetAppearanceForSet returns [0] first).
             def.AppearancesDefault = Gc.Array(new[] { defaultApp, radApp });
 
-            // Register radiant FIRST and default LAST so defaultApp stays the chosen active appearance!
-            var dir = Library.mainAppearanceDirector ?? SceneContext.Instance?.SlimeAppearanceDirector;
+            // Register dependent appearances for both, and ONLY set defaultApp as the chosen active appearance
+            // (never call UpdateChosenSlimeAppearance(def, radApp) so an exception can never leak radApp into AppearancesV01).
+            var dir = Library.mainAppearanceDirector ?? (SceneContext.Instance != null ? SceneContext.Instance.SlimeAppearanceDirector : null);
             if (dir != null)
             {
-                try
-                {
-                    dir.RegisterDependentAppearances(def, radApp);
-                    dir.UpdateChosenSlimeAppearance(def, radApp);
-                    dir.RegisterDependentAppearances(def, defaultApp);
-                    dir.UpdateChosenSlimeAppearance(def, defaultApp);
-                }
-                catch { }
+                try { dir.RegisterDependentAppearances(def, radApp); } catch { }
+                try { dir.RegisterDependentAppearances(def, defaultApp); } catch { }
+                try { dir.UpdateChosenSlimeAppearance(def, defaultApp); } catch { }
             }
             if (!_builtPediaSpecs.Exists(x => x.Spec.Def.Pointer == def.Pointer))
                 _builtPediaSpecs.Add((s, top, mid, bot));
@@ -468,7 +485,10 @@ namespace ClassicSlimes
         {
             Color top = new(0.96f, 0.88f, 1.00f), mid = new(0.78f, 0.28f, 0.92f), bot = new(0.18f, 0.68f, 0.96f),
                   ammo = new(0.86f, 0.42f, 0.96f), radCol = new(0.92f, 0.48f, 1.00f);
-            var m = Object.Instantiate(GordoFacets.Tiles ?? Visuals.Mats["Mosaic"]);
+            Material mosaicSrc = GordoFacets.Tiles;
+            if (mosaicSrc == null) Visuals.Mats.TryGetValue("Mosaic", out mosaicSrc);
+            if (mosaicSrc == null) mosaicSrc = Mat.Find("slimePinkBase");
+            var m = Object.Instantiate(mosaicSrc);
             m.name = "ClassicSlimes_MosaicRadiantBody";
             m.hideFlags = HideFlags.DontUnloadUnusedAsset;
             m.Palette(top, mid, bot);

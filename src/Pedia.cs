@@ -63,6 +63,25 @@ namespace ClassicSlimes
             LoggedRadCard.Clear();
             OrigGridLayout.Clear();
             OrigManualGrid.Clear();
+            _verifiedRadScreenPtr = IntPtr.Zero;
+            _verifiedRadItemsPtr = IntPtr.Zero;
+            _verifiedRadItemsCount = -1;
+            _verifiedRadOursCount = -1;
+        }
+
+        static IntPtr _verifiedRadScreenPtr, _verifiedRadItemsPtr;
+        static int _verifiedRadItemsCount = -1, _verifiedRadOursCount = -1;
+
+        internal static bool IsRadiantScreenVerified(PediaRadiantSlimeScreen scr)
+        {
+            if (!U.Alive(scr) || scr.Pointer != _verifiedRadScreenPtr) return false;
+            if (RadiantBySlime.Count != _verifiedRadOursCount) return false;
+            var rt = scr._category?.TryCast<PediaRuntimeCategory>();
+            var items = rt?._items;
+            if (items == null || items.Pointer != _verifiedRadItemsPtr || items.Count != _verifiedRadItemsCount) return false;
+            if (scr._buttons == null || scr._buttons.Length < items.Count) return false;
+            int expectedNav = Mathf.Min(items.Count, scr._buttons.Length);
+            return scr._gridNavigation == null || scr._gridNavigation._totalCount == expectedNav;
         }
 
         public static void RegisterRadiant(IdentifiableType slime, RadiantSlimePediaEntry entry, Sprite cardArt)
@@ -222,6 +241,13 @@ namespace ClassicSlimes
             }
 
             SyncRadiantGridNav(scr, items.Count);
+            if (scr._buttons != null && scr._buttons.Length >= items.Count)
+            {
+                _verifiedRadScreenPtr = scr.Pointer;
+                _verifiedRadItemsPtr = items.Pointer;
+                _verifiedRadItemsCount = items.Count;
+                _verifiedRadOursCount = RadiantBySlime.Count;
+            }
         }
 
         internal static void SyncRadiantGridNav(PediaRadiantSlimeScreen scr, int itemCount = -1)
@@ -313,13 +339,14 @@ namespace ClassicSlimes
         {
             try
             {
+                RadiantLooks.RetryRadiantPediaRegistrationIfNeeded();
                 srt ??= GameContext.Instance?.AutoSaveDirector?._saveReferenceTranslation;
                 var lookup = srt?._pediaEntryLookup;
                 if (lookup == null) return;
                 int added = 0;
-                foreach (var pe in Resources.FindObjectsOfTypeAll<PediaEntry>())
+                void AddEntry(PediaEntry pe)
                 {
-                    if (pe == null) continue;
+                    if (pe == null) return;
                     try
                     {
                         string pid = pe.PersistenceId;
@@ -330,7 +357,8 @@ namespace ClassicSlimes
                     {
                         string nm = pe.name;
                         if (!string.IsNullOrEmpty(nm) && !lookup.ContainsKey(nm)) { lookup[nm] = pe; added++; }
-                        if (!string.IsNullOrEmpty(nm) && !nm.Contains('.') && nm.EndsWith("_slime", StringComparison.Ordinal))
+                        bool isRadEntry = pe.TryCast<RadiantSlimePediaEntry>() != null;
+                        if (!isRadEntry && !string.IsNullOrEmpty(nm) && !nm.Contains('.') && nm.EndsWith("_slime", StringComparison.Ordinal))
                         {
                             string k = "Pink." + nm;
                             if (!lookup.ContainsKey(k)) { lookup[k] = pe; added++; }
@@ -344,6 +372,9 @@ namespace ClassicSlimes
                     }
                     catch { }
                 }
+                foreach (var kv in RadiantBySlime) AddEntry(kv.Value);
+                foreach (var kv in Foods.FoodPediaEntries) AddEntry(kv.Value);
+                foreach (var pe in Resources.FindObjectsOfTypeAll<PediaEntry>()) AddEntry(pe);
                 if (added > 0 && Diag.Enabled) ClassicSlimesMod.Log.Msg($"[pedia] registered {added} persistence key(s) in SaveReferenceTranslation");
             }
             catch (Exception e) { ClassicSlimesMod.Log.Warning("Pedia persistence register: " + e.Message); }
@@ -577,10 +608,14 @@ namespace ClassicSlimes
         static void Postfix(SaveReferenceTranslation __instance) => PediaArt.RegisterPersistence(__instance);
     }
 
-    [HarmonyPatch(typeof(GameModelPushHelpers), nameof(GameModelPushHelpers.PushPedia))]
-    static class PushPediaPersistencePatch
+    [HarmonyPatch(typeof(SaveReferenceTranslation), nameof(SaveReferenceTranslation.CreateLoadReferenceTranslation))]
+    static class CreateLoadReferenceTranslationPediaPatch
     {
-        static void Prefix() => PediaArt.RegisterPersistence();
+        static void Prefix(SaveReferenceTranslation __instance)
+        {
+            try { PediaArt.RegisterPersistence(__instance); }
+            catch { }
+        }
     }
 
     [HarmonyPatch(typeof(PediaRadiantSlimeScreen))]
@@ -654,7 +689,11 @@ namespace ClassicSlimes
         [HarmonyPatch("Update")]
         static void UpdatePrefix(PediaRadiantSlimeScreen __instance)
         {
-            try { PediaArt.EnsureRadiantScreen(__instance, null, true); }
+            try
+            {
+                if (__instance == null || PediaArt.IsRadiantScreenVerified(__instance)) return;
+                PediaArt.EnsureRadiantScreen(__instance, null, true);
+            }
             catch { }
         }
 
@@ -674,8 +713,9 @@ namespace ClassicSlimes
         {
             try
             {
-                var src = __instance?._iconSource?.TryCast<PediaEntry>();
-                if (src != null && PediaArt.RadiantCardSprites.ContainsKey(src.Pointer))
+                if (!U.Alive(__instance)) return true;
+                var src = __instance._iconSource != null ? __instance._iconSource.TryCast<PediaEntry>() : null;
+                if (U.Alive(src) && PediaArt.RadiantCardSprites.ContainsKey(src.Pointer))
                     return false;
             }
             catch { }
@@ -700,16 +740,24 @@ namespace ClassicSlimes
     [HarmonyPatch(typeof(Il2CppMonomiPark.SlimeRancher.Slime.RadiantSlimeDirector), nameof(Il2CppMonomiPark.SlimeRancher.Slime.RadiantSlimeDirector.UnlockRadiantPediaEntry))]
     static class UnlockRadiantPediaPatch
     {
-        static void Postfix(IdentifiableType radiantBaseType)
+        static bool Prefix(Il2CppMonomiPark.SlimeRancher.Slime.RadiantSlimeDirector __instance, IdentifiableType __0)
         {
             try
             {
-                if (radiantBaseType == null || !PediaArt.RadiantBySlime.TryGetValue(radiantBaseType.Pointer, out var re) || re == null) return;
+                if (!U.Alive(__0)) return true;
+                RadiantLooks.RetryRadiantPediaRegistrationIfNeeded();
+                if (!PediaArt.RadiantBySlime.TryGetValue(__0.Pointer, out var re) || !U.Alive(re)) return true;
                 RadiantLooks.EnsureRadiantPediaCategory();
-                var pd = SceneContext.Instance?.PediaDirector;
-                if (pd != null && !pd.IsUnlocked(re)) pd.Unlock(re, true);
+                var pd = U.Alive(SceneContext.Instance) ? SceneContext.Instance.PediaDirector : null;
+                if (U.Alive(pd))
+                {
+                    var gen = U.Alive(__instance) && U.Alive(__instance._config) ? __instance._config.GeneralEntry : null;
+                    if (U.Alive(gen) && !pd.IsUnlocked(gen)) pd.Unlock(gen, true);
+                    if (!pd.IsUnlocked(re)) pd.Unlock(re, true);
+                }
+                return false; // handled directly so vanilla dictionary lookup never throws and skips Postfix
             }
-            catch { }
+            catch { return true; }
         }
     }
 }

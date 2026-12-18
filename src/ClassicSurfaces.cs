@@ -140,12 +140,17 @@ namespace ClassicSlimes
         /// gets the same tiles in the largo colours; special part shaders (crystal, tangle flower, no-wobble rocks) keep
         /// their look. The "_MosaicPart" name lets ElasticGlassRig put the clear coat over every one of them.
         /// </summary>
-        static Material MosaicPart(Material src, Color top, Color mid, Color bottom, float tint)
+        static Material MosaicPart(Material src, string appName, bool isRadApp, Color top, Color mid, Color bottom, float tint)
         {
             var shader = src.shader != null ? src.shader.name : "";
             if (!shader.StartsWith("SR/AMP/Slime/")) return null;
-            var m = new Material(src) { name = src.name + "_MosaicPart", hideFlags = HideFlags.DontUnloadUnusedAsset };
-            if (shader == "SR/AMP/Slime/Body") MosaicSurface(m, top, mid, bottom, tint, !m.IsKeywordEnabled("_BODYCOLORING_SLOOMBER"));
+            var m = new Material(src) { name = $"{appName}_{src.name}_MosaicPart", hideFlags = HideFlags.DontUnloadUnusedAsset };
+            if (shader == "SR/AMP/Slime/Body")
+            {
+                if (isRadApp && !m.IsKeywordEnabled("_ENABLERADIANTEFFECT_ON"))
+                    RadiantLooks.EnableRadiantOnBody(m, top, mid, bottom, 0.55f);
+                MosaicSurface(m, top, mid, bottom, tint, !m.IsKeywordEnabled("_BODYCOLORING_SLOOMBER"));
+            }
             else { m.Flt("_GlossPower", 0.82f); m.Flt("_BodyLightingContribution", 0.85f); Mat.Track(m); }
             return m;
         }
@@ -154,6 +159,7 @@ namespace ClassicSlimes
         // Keep its stripe/crack keywords and textures: the mosaic mask and normal map are separate shader features.
         static void MosaicNative(SlimeAppearance app, float tint)
         {
+            if (app == null || app._structures == null) return;
             var pal = app._colorPalette;
             bool isRadApp = RadiantLooks.IsRadiantAppearance(app);
             var source = app._structures;
@@ -167,15 +173,18 @@ namespace ClassicSlimes
                 var src = mats[0];
                 if (src.name.Contains("_MosaicNative") || bodies.ContainsKey(src.Pointer)) continue;
                 Material m;
+                string bodyMatName = $"{app.name}_{src.name}_MosaicNative";
                 if (src.shader != null && src.shader.name == "SR/AMP/Slime/Body")
-                    m = new Material(src) { name = src.name + "_MosaicNative", hideFlags = HideFlags.DontUnloadUnusedAsset };
+                    m = new Material(src) { name = bodyMatName, hideFlags = HideFlags.DontUnloadUnusedAsset };
                 else
-                    m = Mat.Clone(src.name + "_MosaicNative", "slimePinkBase", "slimeRockBase");
+                    m = Mat.Clone(bodyMatName, "slimePinkBase", "slimeRockBase");
                 if (m == null) continue;
                 if (isRadApp && !m.IsKeywordEnabled("_ENABLERADIANTEFFECT_ON"))
                     RadiantLooks.EnableRadiantOnBody(m, pal.Top, pal.Middle, pal.Bottom, 0.55f);
                 // Sloomber's star mode is exclusive with MULTI; Quantum's spiral mask should also remain intact.
-                bool hasSwirl = m.HasProperty("_ColorMask") && (m.GetTexture("_ColorMask")?.name?.IndexOf("quantumSwirl", StringComparison.OrdinalIgnoreCase) >= 0);
+                var maskTex = m.HasProperty("_ColorMask") ? m.GetTexture("_ColorMask") : null;
+                bool hasSwirl = maskTex != null && !string.IsNullOrEmpty(maskTex.name)
+                    && maskTex.name.IndexOf("quantumSwirl", StringComparison.OrdinalIgnoreCase) >= 0;
                 MosaicSurface(m, pal.Top, pal.Middle, pal.Bottom, tint, !m.IsKeywordEnabled("_BODYCOLORING_SLOOMBER") && !hasSwirl);
                 bodies[src.Pointer] = m;
             }
@@ -201,7 +210,9 @@ namespace ClassicSlimes
                     {
                         if (!ringed.TryGetValue(mk.Pointer, out var rings))
                         {
-                            rings = new Material(mk) { name = mk.name + "_rings_MosaicPart", hideFlags = HideFlags.DontUnloadUnusedAsset };
+                            rings = new Material(mk) { name = $"{app.name}_{mk.name}_rings_MosaicPart", hideFlags = HideFlags.DontUnloadUnusedAsset };
+                            if (isRadApp && !rings.IsKeywordEnabled("_ENABLERADIANTEFFECT_ON"))
+                                RadiantLooks.EnableRadiantOnBody(rings, pal.Top, pal.Middle, pal.Bottom, 0.55f);
                             MosaicSurface(rings, pal.Top, pal.Middle, pal.Bottom, tint, false);
                             ringed[mk.Pointer] = rings;
                         }
@@ -212,7 +223,7 @@ namespace ClassicSlimes
                     {
                         if (!partCache.TryGetValue(mk.Pointer, out var part))
                         {
-                            part = MosaicPart(mk, pal.Top, pal.Middle, pal.Bottom, tint);
+                            part = MosaicPart(mk, app.name, isRadApp, pal.Top, pal.Middle, pal.Bottom, tint);
                             partCache[mk.Pointer] = part;
                         }
                         if (part != null) { list.Add(part); changed = true; parts++; continue; }

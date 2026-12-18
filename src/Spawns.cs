@@ -36,7 +36,7 @@ namespace ClassicSlimes
 
         static readonly string[] Excluded = { "gold", "lucky", "tarr", "yolky" };
 
-        static readonly HashSet<IntPtr> _touched = new();
+        static readonly HashSet<int> _touched = new();
         public static int ReAdded;
 
         internal static void ClearSession()
@@ -46,6 +46,8 @@ namespace ClassicSlimes
             _homes.Clear();
             AddedPerScene.Clear();
             Modified.Clear();
+            ReAdded = 0;
+            _awakeLogged = 0;
         }
 
         /// <summary>Adds the classic slimes to the spawner's slime constraints; returns how many members were added (idempotent).</summary>
@@ -112,7 +114,7 @@ namespace ClassicSlimes
 
         public const float HomeFraction = 0.3f;
         static readonly List<(DirectedActorSpawner sp, string scene, string names)> _homes = new();
-        static readonly HashSet<IntPtr> _homeSet = new();
+        static readonly HashSet<int> _homeSet = new();
 
         /// <summary>Stable hash in [0,1) (string.GetHashCode is randomised per process).</summary>
         internal static float Hash01(string s)
@@ -166,11 +168,31 @@ namespace ClassicSlimes
             if (_entries.Count == 0 || spawner == null || !IsWildSlimeSpawner(spawner)) return;
             string scene = spawner.gameObject.scene.name?.ToLowerInvariant() ?? "";
             if (!_entries.Any(e => e.scenes.Any(z => scene.Contains(z)))) return;
-            _touched.Add(spawner.Pointer);
-            if (Cfg.SpawnHomes.Value && _homeSet.Add(spawner.Pointer))
+            int id = spawner.GetInstanceID();
+            if (_touched.Count > 2048)
+            {
+                var liveIds = new HashSet<int>();
+                try
+                {
+                    foreach (var s in UnityEngine.Object.FindObjectsOfType<DirectedActorSpawner>(true))
+                        if (U.Alive(s)) liveIds.Add(s.GetInstanceID());
+                }
+                catch { }
+                _touched.RemoveWhere(x => !liveIds.Contains(x));
+                _homeSet.RemoveWhere(x => !liveIds.Contains(x));
+                var deadMod = new List<int>();
+                foreach (var mk in Modified.Keys) if (!liveIds.Contains(mk)) deadMod.Add(mk);
+                foreach (var mk in deadMod) Modified.Remove(mk);
+            }
+            _touched.Add(id);
+            if (Cfg.SpawnHomes.Value && _homeSet.Add(id))
             {
                 var names = _entries.Where(e => e.scenes.Any(z => scene.Contains(z)) && IsHome(spawner, scene, e.spec)).Select(e => e.spec.Name).ToList();
-                if (names.Count > 0) _homes.Add((spawner, scene, string.Join("+", names)));
+                if (names.Count > 0)
+                {
+                    if (_homes.Count > 256) _homes.RemoveAll(h => h.sp == null);
+                    _homes.Add((spawner, scene, string.Join("+", names)));
+                }
             }
             int k = Apply(spawner, scene);
             if (k <= 0) return;
@@ -197,7 +219,7 @@ namespace ClassicSlimes
         /// </summary>
         internal static void BeforeSpawnCheck(DirectedActorSpawner spawner)
         {
-            if (spawner == null || !_touched.Contains(spawner.Pointer)) return;
+            if (spawner == null || !_touched.Contains(spawner.GetInstanceID()) || !IsWildSlimeSpawner(spawner)) return;
             string scene = spawner.gameObject.scene.name?.ToLowerInvariant() ?? "";
             int k = Apply(spawner, scene);
             if (k > 0) { ReAdded += k; Modified[spawner.GetInstanceID()] = scene + "/" + spawner.name; }

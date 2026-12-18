@@ -111,7 +111,7 @@ namespace ClassicSlimes
             return written == 0 ? 2f : ov / (float)written;
         }
 
-        static readonly System.Collections.Generic.Dictionary<int, (Texture2D tex, int set)> _shared = new();
+        static readonly System.Collections.Generic.Dictionary<int, (Mesh mesh, Texture2D tex, int set)> _shared = new();
         /// <summary>
         /// Spiral mask for a largo body mesh, baked once per mesh and kept (never destroyed by later bakes,
         /// unlike <see cref="Bake"/>'s single debug texture). <paramref name="set"/> = uv set for _ColorMaskUV1.
@@ -121,20 +121,25 @@ namespace ClassicSlimes
             set = 0;
             if (mesh == null) return null;
             int id = mesh.GetInstanceID();
-            if (_shared.TryGetValue(id, out var e) && e.tex != null) { set = e.set; return e.tex; }
+            if (_shared.TryGetValue(id, out var e) && e.tex != null && e.mesh != null) { set = e.set; return e.tex; }
             var keep = _last; _last = null;   // this bake must not destroy the base quantum's mask
             int lastSet = LastSet;
             var tex = Bake(mesh);
             _last = keep;
-            if (tex != null) { set = LastSet; _shared[id] = (tex, set); }
+            if (tex != null) { set = LastSet; _shared[id] = (mesh, tex, set); }
             LastSet = lastSet;
             return tex;
         }
 
         internal static void ClearSession()
         {
+            // Never destroy live _shared textures here: permanent Quantum largo materials keep referencing them across reloads.
             var dead = new System.Collections.Generic.List<int>();
-            foreach (var kv in _shared) if (kv.Value.tex == null) dead.Add(kv.Key);
+            foreach (var kv in _shared)
+            {
+                if (!U.Alive(kv.Value.tex))
+                    dead.Add(kv.Key);
+            }
             foreach (var k in dead) _shared.Remove(k);
         }
 
@@ -182,7 +187,8 @@ namespace ClassicSlimes
                         }
                     grown = next;
                 }
-                var tex = new Texture2D(N, N, TextureFormat.RGBA32, true, true) { name = "ClassicSlimes_quantumSwirl" };
+                string meshTag = string.IsNullOrEmpty(mesh.name) ? mesh.GetInstanceID().ToString() : mesh.name;
+                var tex = new Texture2D(N, N, TextureFormat.RGBA32, true, true) { name = "ClassicSlimes_quantumSwirl_" + meshTag };
                 var px = new Color[N * N];
                 for (int i = 0; i < px.Length; i++) px[i] = new Color(val[i], 0f, 0f, 1f);
                 tex.SetPixels(px);
@@ -207,18 +213,26 @@ namespace ClassicSlimes
         {
             var a = new Texture2D(N, N, TextureFormat.RGBA32, false, true);
             var b = new Texture2D(N, N, TextureFormat.RGBA32, false, true);
-            var pa = new Color[N * N]; var pb = new Color[N * N];
-            for (int i = 0; i < pa.Length; i++)
+            try
             {
-                pa[i] = new Color(px[i].r, has[i] ? 0.25f + 0.5f * px[i].r : 0f, has[i] ? 0.25f : 0f, 1f);
-                var p = pos[i] - Centre;
-                pb[i] = has[i] ? new Color(p.x + 0.5f, p.y + 0.5f, p.z + 0.5f, 1f) : Color.black;
+                var pa = new Color[N * N]; var pb = new Color[N * N];
+                for (int i = 0; i < pa.Length; i++)
+                {
+                    pa[i] = new Color(px[i].r, has[i] ? 0.25f + 0.5f * px[i].r : 0f, has[i] ? 0.25f : 0f, 1f);
+                    var p = pos[i] - Centre;
+                    pb[i] = has[i] ? new Color(p.x + 0.5f, p.y + 0.5f, p.z + 0.5f, 1f) : Color.black;
+                }
+                a.SetPixels(pa); a.Apply(false);
+                b.SetPixels(pb); b.Apply(false);
+                Directory.CreateDirectory(Diag.Dir);
+                File.WriteAllBytes(Path.Combine(Diag.Dir, "qswirl.png"), Il2CppImageConversionManager.EncodeToPNG(a));
+                File.WriteAllBytes(Path.Combine(Diag.Dir, "qswirl_pos.png"), Il2CppImageConversionManager.EncodeToPNG(b));
             }
-            a.SetPixels(pa); a.Apply(false);
-            b.SetPixels(pb); b.Apply(false);
-            File.WriteAllBytes(Path.Combine(Diag.Dir, "qswirl.png"), Il2CppImageConversionManager.EncodeToPNG(a));
-            File.WriteAllBytes(Path.Combine(Diag.Dir, "qswirl_pos.png"), Il2CppImageConversionManager.EncodeToPNG(b));
-            Object.Destroy(a); Object.Destroy(b);
+            finally
+            {
+                if (a != null) Object.Destroy(a);
+                if (b != null) Object.Destroy(b);
+            }
         }
     }
 }

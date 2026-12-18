@@ -231,11 +231,16 @@ namespace ClassicSlimes
         sealed class SavedPlayerState
         {
             public float X, Y, Z, Yaw, Pitch;
-            public Vector3 Pos => new Vector3(X, Y, Z);
+            public bool HasLocal;
+            public float LocalX, LocalY, LocalZ;
+            public Vector3 ResolveWorldPos() => HasLocal ? IslandOrigin + new Vector3(LocalX, LocalY, LocalZ) : new Vector3(X, Y, Z);
         }
         static readonly Dictionary<string, SavedPlayerState> _savedPlayerStates = new(StringComparer.OrdinalIgnoreCase);
         static bool _playerStateFileLoaded;
+        static bool _playerStateIoFailed;
+        static bool _savedGameLoadedForSession;
         static bool _saveResumeDoneForSession;
+        static float _lastGadgetBlockToast;
         static int _resumeEnforceFrames;
         static float _resumeEnforceDeadline;
         static Vector3 _resumeEnforcePos;
@@ -856,7 +861,13 @@ namespace ClassicSlimes
             _postWarpGuardRescues = 0;
             _lastCleanupFrame = -1;
             _cachedPlayerCc = null;
+            _playerStateFileLoaded = false;
+            _playerStateIoFailed = false;
+            _savedPlayerStates.Clear();
+            _savedGameLoadedForSession = false;
             _saveResumeDoneForSession = false;
+            ClassicIslandSpawns.ClearSession();
+            IslandOrigin = OffshoreCandidates[0];
             _resumeEnforceFrames = 0;
             _resumeEnforceDeadline = 0f;
             _hasLastPlayerPos = false;
@@ -883,17 +894,45 @@ namespace ClassicSlimes
         public static void OnSavedGameLoaded()
         {
             if (!IsIslandEnabled) return;
-            // Fresh save loaded: allow one-shot Classic Island resume for this loaded save
-            _saveResumeDoneForSession = false;
+            _savedGameLoadedForSession = true;
             _resumeEnforceFrames = 0;
-            if (Built && (IslandRoot == null || TerrainCollider == null))
+            if (Built && (!U.Alive(IslandRoot) || !U.Alive(TerrainCollider)))
                 Teardown();
-            if (IsInHostGroup())
+
+            SceneGroup targetSg = null;
+            try
             {
+                var sc = SceneContext.Instance;
+                var gm = sc != null ? sc.GameModel : null;
+                var pm = gm != null ? gm.player : null;
+                if (pm != null && U.Alive(pm.sceneGroup))
+                    targetSg = pm.sceneGroup;
+            }
+            catch { }
+            if (!U.Alive(targetSg))
+                targetSg = GetCurrentSceneGroup();
+
+            bool targetInHost = U.Alive(targetSg)
+                && string.Equals(targetSg.name, HostSceneGroup, StringComparison.OrdinalIgnoreCase);
+
+            if (targetInHost)
+            {
+                _saveResumeDoneForSession = false;
+                ClassicIslandSpawns.ResetRelocatedRestoreFlag();
                 if (!IsIslandBuilt && !_setupRunning)
+                {
                     MelonCoroutines.Start(SetupCo("savedGameLoaded", _sessionGen));
+                }
                 else if (IsIslandBuilt)
+                {
                     TryBeginIslandResume("savedGameLoaded");
+                    ClassicIslandSpawns.RestoreRelocatedIslandActors();
+                }
+            }
+            else
+            {
+                // Loaded a save outside ConservatoryFields: do not trigger stale island resume if player later walks back to Conservatory
+                _saveResumeDoneForSession = true;
             }
         }
 
@@ -1107,7 +1146,7 @@ namespace ClassicSlimes
 
             byte[] bytes = Res.Bytes("classic_island_manifest.json");
             string src = "embedded";
-            if (bytes == null)
+            if (bytes == null && Diag.Enabled)
             {
                 try
                 {
@@ -1710,12 +1749,16 @@ namespace ClassicSlimes
                         // Wait until Conservatory terrain colliders actually respond to a raycast
                         if (HasConservatoryGround()) break;
                     }
-                    yield return new WaitForSeconds(0.35f);
+                    yield return new WaitForSecondsRealtime(0.35f);
                 }
 
                 if (gen != _sessionGen || !IsIslandEnabled || !IsInHostGroup()) yield break;
+                var postLoader = GetSceneLoader();
+                if ((postLoader != null && postLoader.IsSceneLoadInProgress) || !U.Alive(U.Player))
+                    yield break;
                 if (!consScene.IsValid() || !consScene.isLoaded)
-                    consScene = SceneManager.GetActiveScene();
+                    consScene = SceneManager.GetSceneByName("zoneConservatory");
+                if (!consScene.IsValid() || !consScene.isLoaded) yield break;
 
                 BuildWorld(consScene, reason);
             }
@@ -1935,6 +1978,9 @@ namespace ClassicSlimes
                 // Seamless save-resume: if player last saved on Classic Island, restore them right where they stood
                 TryBeginIslandResume("build:" + reason);
             }
+
+            if (_savedGameLoadedForSession)
+                ClassicIslandSpawns.RestoreRelocatedIslandActors();
         }
 
         static bool HasGroundColliderAt(Vector3 center, float radius)
@@ -2646,7 +2692,9 @@ namespace ClassicSlimes
             if (_repopulateAfterSave > 0f && Time.unscaledTime >= _repopulateAfterSave)
             {
                 _repopulateAfterSave = 0f;
-                if (CoopCompat.IsAnyPlayerOnIsland())
+                var loader = GetSceneLoader();
+                bool loading = loader != null && loader.IsSceneLoadInProgress;
+                if (!loading && IsInHostGroup() && CoopCompat.IsAnyPlayerOnIsland())
                 {
                     ClassicIslandGroves.EnsurePopulated(true);
                     ClassicIslandSpawns.EnsurePopulated(true);
@@ -2694,9 +2742,12 @@ namespace ClassicSlimes
         {
             try
             {
+                if (!U.Alive(SceneContext.Instance) || SceneContext.Instance.GameModel == null) return "";
+                string sidecarKey = ClassicRadiantSidecar.GetActiveSaveKey();
+                if (!string.IsNullOrWhiteSpace(sidecarKey)) return SanitizeSaveKey(sidecarKey);
                 var gc = GameContext.Instance;
-                var asd = gc != null ? gc.AutoSaveDirector : null;
-                if (asd != null)
+                var asd = U.Alive(gc) ? gc.AutoSaveDirector : null;
+                if (U.Alive(asd))
                 {
                     try
                     {
@@ -2714,12 +2765,12 @@ namespace ClassicSlimes
                 }
             }
             catch { }
-            return "default";
+            return "";
         }
 
         static string SanitizeSaveKey(string s)
         {
-            if (string.IsNullOrWhiteSpace(s)) return "default";
+            if (string.IsNullOrWhiteSpace(s)) return "";
             s = s.Trim();
             if (s.EndsWith(".sav", StringComparison.OrdinalIgnoreCase))
                 s = s.Substring(0, s.Length - 4);
@@ -2737,46 +2788,71 @@ namespace ClassicSlimes
         static void LoadPlayerStatesFile(bool forceReload = false)
         {
             if (_playerStateFileLoaded && !forceReload) return;
-            _playerStateFileLoaded = true;
-            _savedPlayerStates.Clear();
+            _playerStateIoFailed = false;
             try
             {
                 string path = PlayerStateFilePath;
-                if (!File.Exists(path)) return;
-                string json = File.ReadAllText(path, Encoding.UTF8);
-                if (string.IsNullOrWhiteSpace(json)) return;
-                using var doc = JsonDocument.Parse(json);
-                var root = doc.RootElement;
-                if (root.ValueKind != JsonValueKind.Object) return;
-                if (root.TryGetProperty("version", out var vEl) && vEl.ValueKind == JsonValueKind.Number && vEl.GetInt32() != PlayerStateSchemaVersion)
-                    return;
-                if (!root.TryGetProperty("saves", out var savesEl) || savesEl.ValueKind != JsonValueKind.Object)
-                    return;
-                foreach (var prop in savesEl.EnumerateObject())
+                if (!File.Exists(path))
                 {
-                    var el = prop.Value;
-                    if (el.ValueKind != JsonValueKind.Object) continue;
-                    float x = ReadFloat(el, "x", float.NaN);
-                    float y = ReadFloat(el, "y", float.NaN);
-                    float z = ReadFloat(el, "z", float.NaN);
-                    float yaw = ReadFloat(el, "yaw", 0f);
-                    float pitch = ReadFloat(el, "pitch", 0f);
-                    if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(z)) continue;
-                    _savedPlayerStates[SanitizeSaveKey(prop.Name)] = new SavedPlayerState
-                    {
-                        X = x,
-                        Y = y,
-                        Z = z,
-                        Yaw = NormalizeYaw(yaw),
-                        Pitch = float.IsFinite(pitch) ? Mathf.Clamp(pitch, -85f, 85f) : 0f,
-                    };
+                    _savedPlayerStates.Clear();
+                    _playerStateFileLoaded = true;
+                    return;
                 }
+                string json = File.ReadAllText(path, Encoding.UTF8);
+                var parsed = new Dictionary<string, SavedPlayerState>(StringComparer.OrdinalIgnoreCase);
+                if (!string.IsNullOrWhiteSpace(json))
+                {
+                    using var doc = JsonDocument.Parse(json);
+                    var root = doc.RootElement;
+                    if (root.ValueKind == JsonValueKind.Object
+                        && (!root.TryGetProperty("version", out var vEl) || vEl.ValueKind != JsonValueKind.Number || vEl.GetInt32() == PlayerStateSchemaVersion)
+                        && root.TryGetProperty("saves", out var savesEl) && savesEl.ValueKind == JsonValueKind.Object)
+                    {
+                        foreach (var prop in savesEl.EnumerateObject())
+                        {
+                            var el = prop.Value;
+                            if (el.ValueKind != JsonValueKind.Object) continue;
+                            float x = ReadFloat(el, "x", float.NaN);
+                            float y = ReadFloat(el, "y", float.NaN);
+                            float z = ReadFloat(el, "z", float.NaN);
+                            float lx = ReadFloat(el, "lx", float.NaN);
+                            float ly = ReadFloat(el, "ly", float.NaN);
+                            float lz = ReadFloat(el, "lz", float.NaN);
+                            float yaw = ReadFloat(el, "yaw", 0f);
+                            float pitch = ReadFloat(el, "pitch", 0f);
+                            bool hasLocal = float.IsFinite(lx) && float.IsFinite(ly) && float.IsFinite(lz);
+                            if (!hasLocal && (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(z))) continue;
+                            string sk = SanitizeSaveKey(prop.Name);
+                            if (string.IsNullOrEmpty(sk)) continue;
+                            parsed[sk] = new SavedPlayerState
+                            {
+                                X = float.IsFinite(x) ? x : 0f,
+                                Y = float.IsFinite(y) ? y : 0f,
+                                Z = float.IsFinite(z) ? z : 0f,
+                                HasLocal = hasLocal,
+                                LocalX = hasLocal ? lx : 0f,
+                                LocalY = hasLocal ? ly : 0f,
+                                LocalZ = hasLocal ? lz : 0f,
+                                Yaw = NormalizeYaw(yaw),
+                                Pitch = float.IsFinite(pitch) ? Mathf.Clamp(pitch, -85f, 85f) : 0f,
+                            };
+                        }
+                    }
+                }
+                _savedPlayerStates.Clear();
+                foreach (var kv in parsed) _savedPlayerStates[kv.Key] = kv.Value;
+                _playerStateFileLoaded = true;
             }
-            catch (Exception e) { Log.Warning("[island] load island_player_state.json: " + e.Message); }
+            catch (Exception e)
+            {
+                _playerStateIoFailed = true;
+                Log.Warning("[island] load island_player_state.json (preserving existing file): " + e.Message);
+            }
         }
 
         static void SavePlayerStatesFile()
         {
+            if (_playerStateIoFailed) return;
             try
             {
                 Directory.CreateDirectory(Diag.Dir);
@@ -2794,6 +2870,12 @@ namespace ClassicSlimes
                     sb.Append("\"x\": ").Append(s.X.ToString("0.###", ic)).Append(", ");
                     sb.Append("\"y\": ").Append(s.Y.ToString("0.###", ic)).Append(", ");
                     sb.Append("\"z\": ").Append(s.Z.ToString("0.###", ic)).Append(", ");
+                    if (s.HasLocal)
+                    {
+                        sb.Append("\"lx\": ").Append(s.LocalX.ToString("0.###", ic)).Append(", ");
+                        sb.Append("\"ly\": ").Append(s.LocalY.ToString("0.###", ic)).Append(", ");
+                        sb.Append("\"lz\": ").Append(s.LocalZ.ToString("0.###", ic)).Append(", ");
+                    }
                     sb.Append("\"yaw\": ").Append(s.Yaw.ToString("0.##", ic)).Append(", ");
                     sb.Append("\"pitch\": ").Append(s.Pitch.ToString("0.##", ic)).Append(" }");
                 }
@@ -2854,12 +2936,38 @@ namespace ClassicSlimes
 
         internal static void HandlePlayerPullForSave(GameModel gameModel, PlayerV12 player)
         {
-            if (!IsIslandEnabled || player == null || player.PlayerPos == null) return;
+            if (player == null || player.PlayerPos == null) return;
+
+            var pmCheck = gameModel != null ? gameModel.player : null;
+            var curSg = (pmCheck != null && U.Alive(pmCheck.sceneGroup)) ? pmCheck.sceneGroup : GetCurrentSceneGroup();
+            bool inHostGroup = U.Alive(curSg) && string.Equals(curSg.name, HostSceneGroup, StringComparison.OrdinalIgnoreCase);
+
+            // If Classic Island is disabled OR player is saving in a DIFFERENT SceneGroup (e.g. Grey Labyrinth),
+            // NEVER touch PlayerV12.PlayerPos (would place Conservatory coords inside another SceneGroup -> void!).
+            // Only clear any stale Classic Island resume entry for this save.
+            if (!IsIslandEnabled || !inHostGroup)
+            {
+                if (!CoopCompat.IsCoopClient && (!IsIslandEnabled || _saveResumeDoneForSession))
+                {
+                    string key = GetCurrentSaveKey();
+                    if (!string.IsNullOrEmpty(key))
+                    {
+                        LoadPlayerStatesFile(false);
+                        if (!_playerStateIoFailed && _savedPlayerStates.Remove(key))
+                        {
+                            SavePlayerStatesFile();
+                            Log.Msg($"[island] save-resume: cleared '{key}' (saved off-host/disabled)");
+                        }
+                    }
+                }
+                return;
+            }
 
             Vector3 serializedPos = player.PlayerPos.Value;
             var livePlayer = U.Player;
-            Vector3 livePos = livePlayer != null ? livePlayer.transform.position : serializedPos;
-            bool liveOnIsland = livePlayer != null && IsInOffshoreZone(livePos);
+            bool hasLivePlayer = U.Alive(livePlayer);
+            Vector3 livePos = hasLivePlayer ? livePlayer.transform.position : serializedPos;
+            bool liveOnIsland = hasLivePlayer && IsInOffshoreZone(livePos);
             bool serializedOnIsland = IsInOffshoreZone(serializedPos);
             if (CoopCompat.IsCoopClient)
             {
@@ -2872,24 +2980,43 @@ namespace ClassicSlimes
                 return;
             }
             string saveKey = GetCurrentSaveKey();
+            if (string.IsNullOrEmpty(saveKey))
+            {
+                if (liveOnIsland || serializedOnIsland)
+                {
+                    player.PlayerPos.Value = SafeConservatoryReturnPos;
+                    if (player.PlayerRotEuler != null)
+                        player.PlayerRotEuler.Value = new Vector3(0f, SafeConservatoryReturnYaw, 0f);
+                }
+                return;
+            }
 
             LoadPlayerStatesFile(false);
 
             if (liveOnIsland || serializedOnIsland)
             {
                 Vector3 recordPos = liveOnIsland ? livePos : serializedPos;
+                bool hasLocal = Built;
+                Vector3 localPos = hasLocal ? (recordPos - IslandOrigin) : Vector3.zero;
                 Vector3 fallbackEuler = player.PlayerRotEuler != null ? player.PlayerRotEuler.Value : Vector3.zero;
                 ReadLiveCameraView(fallbackEuler, out float yaw, out float pitch);
 
-                _savedPlayerStates[saveKey] = new SavedPlayerState
+                if (!_playerStateIoFailed)
                 {
-                    X = recordPos.x,
-                    Y = recordPos.y,
-                    Z = recordPos.z,
-                    Yaw = yaw,
-                    Pitch = pitch,
-                };
-                SavePlayerStatesFile();
+                    _savedPlayerStates[saveKey] = new SavedPlayerState
+                    {
+                        X = recordPos.x,
+                        Y = recordPos.y,
+                        Z = recordPos.z,
+                        HasLocal = hasLocal,
+                        LocalX = localPos.x,
+                        LocalY = localPos.y,
+                        LocalZ = localPos.z,
+                        Yaw = yaw,
+                        Pitch = pitch,
+                    };
+                    SavePlayerStatesFile();
+                }
 
                 // Serialize Conservatory return pad ONLY into the .sav PlayerV12 DTO so uninstalling the mod stays 100% safe
                 player.PlayerPos.Value = SafeConservatoryReturnPos;
@@ -2899,21 +3026,21 @@ namespace ClassicSlimes
                 // Guard in-place background autosaves so live PlayerModel never twitches away from Classic Island
                 try
                 {
-                    if (livePlayer != null && gameModel != null)
+                    if (liveOnIsland && hasLivePlayer && gameModel != null)
                     {
                         var pm = gameModel.player;
                         if (pm != null && !IsInOffshoreZone(pm.position))
-                            pm.position = recordPos;
+                            pm.position = livePos;
                     }
                 }
                 catch { }
 
                 Log.Msg($"[island] save-resume: recorded '{saveKey}' at ({recordPos.x:F2}, {recordPos.y:F2}, {recordPos.z:F2}) yaw={yaw:F1} pitch={pitch:F1}; .sav serialized at Conservatory pad for uninstall safety");
             }
-            else
+            else if (_saveResumeDoneForSession)
             {
                 // Player saved off Classic Island (e.g. returned to Conservatory / Rainbow Island) -> clear resume entry
-                if (_savedPlayerStates.Remove(saveKey))
+                if (!_playerStateIoFailed && _savedPlayerStates.Remove(saveKey))
                 {
                     SavePlayerStatesFile();
                     Log.Msg($"[island] save-resume: cleared '{saveKey}' (player saved off-island)");
@@ -2921,43 +3048,73 @@ namespace ClassicSlimes
             }
         }
 
+        internal static bool IsGadgetPlacementBlocked(Il2CppMonomiPark.SlimeRancher.Player.PlayerItems.GadgetItem item, Vector3 fallbackPos)
+        {
+            if (!IsIslandEnabled || !IsInHostGroup()) return false;
+            if (!U.Alive(item) || !item.HasHeldGadget()) return false;
+            try
+            {
+                var phG = item._gadgetPlaceholderInstanceGadget;
+                if (U.Alive(phG) && IsInOffshoreZone(phG.transform.position))
+                    return true;
+                var phGo = item._gadgetPlaceholderInstance;
+                if (U.Alive(phGo) && IsInOffshoreZone(phGo.transform.position))
+                    return true;
+            }
+            catch { }
+            return fallbackPos.sqrMagnitude > 1f && IsInOffshoreZone(fallbackPos);
+        }
+
+        internal static void NotifyGadgetPlacementBlocked()
+        {
+            if (Time.unscaledTime - _lastGadgetBlockToast > 4f)
+            {
+                _lastGadgetBlockToast = Time.unscaledTime;
+                ClassicIslandHud.ShowToast(
+                    LocText("l.classic_island_title", "Classic Island", "Классический Остров"),
+                    LocText("l.classic_island_no_gadgets", "Gadgets cannot be placed on Classic Island", "На Классическом Острове нельзя ставить гаджеты"),
+                    new Color(0.98f, 0.72f, 0.28f, 1f), 2.5f);
+            }
+        }
+
         static void TryBeginIslandResume(string source)
         {
             if (CoopCompat.IsCoopClient) return;
             if (!IsIslandEnabled || !IsIslandBuilt || _saveResumeDoneForSession) return;
+            if (!_savedGameLoadedForSession || !U.Alive(U.Player)) return;
             string saveKey = GetCurrentSaveKey();
             // If AutoSaveDirector hasn't populated the active save name yet on early scene load, wait for OnSavedGameLoaded
-            if (string.Equals(saveKey, "default", StringComparison.OrdinalIgnoreCase)
-                && !string.Equals(source, "savedGameLoaded", StringComparison.OrdinalIgnoreCase))
+            if (string.IsNullOrEmpty(saveKey))
                 return;
 
             LoadPlayerStatesFile(true);
             _saveResumeDoneForSession = true;
 
             if (!_savedPlayerStates.TryGetValue(saveKey, out var st) || st == null) return;
-            if (!IsInOffshoreZone(st.Pos))
+            Vector3 resolvedPos = st.ResolveWorldPos();
+            if (!IsInOffshoreZone(resolvedPos))
             {
-                Log.Warning($"[island] save-resume: ignoring out-of-bounds saved state for '{saveKey}' ({st.Pos})");
+                Log.Warning($"[island] save-resume: ignoring out-of-bounds saved state for '{saveKey}' ({resolvedPos})");
                 return;
             }
 
             Physics.SyncTransforms();
 
-            // Raycast TerrainCollider downward from (saved.x, saved.y + 80, saved.z) so Beatrix can NEVER spawn under the mesh
-            float safeY = st.Y;
+            // Raycast TerrainCollider downward from (resolved.x, resolved.y + 80, resolved.z) so Beatrix can NEVER spawn under the mesh
+            float safeY = resolvedPos.y;
             bool groundHit = false;
             if (TerrainCollider != null)
             {
-                var ray = new Ray(new Vector3(st.X, st.Y + 80f, st.Z), Vector3.down);
+                var ray = new Ray(new Vector3(resolvedPos.x, resolvedPos.y + 80f, resolvedPos.z), Vector3.down);
                 if (TerrainCollider.Raycast(ray, out var thit, 160f))
                 {
-                    safeY = Mathf.Max(st.Y, thit.point.y + 0.12f);
+                    safeY = Mathf.Max(resolvedPos.y, thit.point.y + 0.12f);
                     groundHit = true;
                 }
             }
-            if (!groundHit && SampleIslandGround(new Vector3(st.X - IslandOrigin.x, 0f, st.Z - IslandOrigin.z), out var gh, out _))
+            if (!groundHit && SampleIslandGround(new Vector3(resolvedPos.x - IslandOrigin.x, 0f, resolvedPos.z - IslandOrigin.z), out var gh, out _))
             {
-                safeY = Mathf.Max(st.Y, gh.y + 0.12f);
+                safeY = Mathf.Max(resolvedPos.y, gh.y + 0.12f);
                 groundHit = true;
             }
 
@@ -2972,7 +3129,7 @@ namespace ClassicSlimes
             }
             else
             {
-                resumePos = new Vector3(st.X, safeY, st.Z);
+                resumePos = new Vector3(resolvedPos.x, safeY, resolvedPos.z);
             }
 
             // Synchronously pre-warm chunks, groves & slimes around the restored Classic Island position
@@ -3110,6 +3267,8 @@ namespace ClassicSlimes
                 }
             }
             catch { }
+
+            RadHud.NotifyExternalWarp(pos);
         }
 
         static string CmdSaveState()
@@ -3492,13 +3651,41 @@ namespace ClassicSlimes
         {
             if (Time.unscaledTime < _seaRescueCooldown) return;
             var p = U.Player;
-            if (p == null) return;
+            if (!U.Alive(p)) return;
             var pos = p.transform.position;
             var d = pos - IslandOrigin;
             float rescueBound = IslandRadius + 220f;
             if (d.x * d.x + d.z * d.z > rescueBound * rescueBound) return;
-            // SR2's seaKillCube top surface sits right at IslandOrigin.y (-7.0): rescue at +0.10 m BEFORE seaKillCube triggers knockout!
-            if (pos.y < IslandOrigin.y + 0.10f)
+
+            bool grounded = false;
+            float predictedY = pos.y;
+            try
+            {
+                var cc = GetPlayerController();
+                if (U.Alive(cc))
+                {
+                    grounded = cc.IsGrounded;
+                    float lookAhead = Mathf.Clamp(Mathf.Max(Time.deltaTime, Time.fixedDeltaTime * 2.5f), 0.05f, 0.12f);
+                    if (cc.Velocity.y < 0f)
+                        predictedY = pos.y + cc.Velocity.y * lookAhead;
+                }
+            }
+            catch { }
+
+            // Dry-beach protection: walking on low sandy shoreline above sea level must never trigger rescue
+            if (grounded && pos.y >= IslandOrigin.y + 0.15f) return;
+
+            bool submerged = pos.y < IslandOrigin.y + 0.15f;
+            bool fallingIntoSea = !grounded && predictedY < IslandOrigin.y + 0.25f;
+            if (fallingIntoSea && U.Alive(TerrainCollider))
+            {
+                float rayDist = Mathf.Max(2.5f, (pos.y - IslandOrigin.y) + 1.0f);
+                var ray = new Ray(pos + Vector3.up * 0.25f, Vector3.down);
+                if (TerrainCollider.Raycast(ray, out var thit, rayDist) && thit.point.y >= IslandOrigin.y + 0.15f)
+                    fallingIntoSea = false;
+            }
+
+            if (submerged || fallingIntoSea)
             {
                 _seaRescueCooldown = Time.unscaledTime + 3f;
                 Fx.Play("FX waterSplat", pos + Vector3.up * 0.5f, 1.5f);
@@ -4286,6 +4473,47 @@ namespace ClassicSlimes
     }
 
     // ------------------------------------------------------------------ Save safety Harmony hooks
+
+    /// <summary>
+    /// Prevents placing persistent player gadgets (Teleporters, Warp Depots, Gordo Snares, etc.) on Classic Island:
+    /// gadgets placed offshore would float over open ocean if the mod is uninstalled and teleporters would drop Beatrix
+    /// into the Slime Sea before Classic Island's async TerrainCollider builds.
+    /// Hooks real GadgetItem.IsPlacementValid (red hologram, no toast spam) and GadgetItem.PlaceGadgetEvent (blocks click + toast).
+    /// </summary>
+    [HarmonyPatch(typeof(Il2CppMonomiPark.SlimeRancher.Player.PlayerItems.GadgetItem), nameof(Il2CppMonomiPark.SlimeRancher.Player.PlayerItems.GadgetItem.IsPlacementValid))]
+    static class IslandGadgetValidityPatch
+    {
+        static void Postfix(Il2CppMonomiPark.SlimeRancher.Player.PlayerItems.GadgetItem __instance, Ray ray, RaycastHit hit, ref bool __result)
+        {
+            if (!__result) return;
+            try
+            {
+                if (ClassicIsland.IsGadgetPlacementBlocked(__instance, hit.point))
+                    __result = false;
+            }
+            catch { }
+        }
+    }
+
+    [HarmonyPatch(typeof(Il2CppMonomiPark.SlimeRancher.Player.PlayerItems.GadgetItem), nameof(Il2CppMonomiPark.SlimeRancher.Player.PlayerItems.GadgetItem.PlaceGadgetEvent))]
+    static class IslandGadgetPlaceBlockPatch
+    {
+        static bool Prefix(Il2CppMonomiPark.SlimeRancher.Player.PlayerItems.GadgetItem __instance)
+        {
+            try
+            {
+                var p = U.Player;
+                Vector3 fallback = U.Alive(p) ? p.transform.position : Vector3.zero;
+                if (ClassicIsland.IsGadgetPlacementBlocked(__instance, fallback))
+                {
+                    ClassicIsland.NotifyGadgetPlacementBlocked();
+                    return false;
+                }
+            }
+            catch { }
+            return true;
+        }
+    }
 
     /// <summary>Cleans uncaptured wild actors inside Classic Island right before PullActors serializes the save.</summary>
     [HarmonyPatch(typeof(GameModelPullHelpers), nameof(GameModelPullHelpers.PullActors))]

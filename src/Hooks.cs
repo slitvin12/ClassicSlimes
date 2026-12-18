@@ -31,10 +31,10 @@ namespace ClassicSlimes
 
         static bool Prefix(UnityEngine.Object __0)
         {
-            if (Faces.Protected.Count == 0 || __0 == null) return true;
+            if (Faces.Protected.Count == 0 || ReferenceEquals(__0, null)) return true;
             IntPtr p;
             try { p = __0.Pointer; } catch { return true; }
-            if (!Faces.Protected.Contains(p)) return true;
+            if (p == IntPtr.Zero || !Faces.Protected.Contains(p)) return true;
             if (Blocked++ == 0)
             {
                 string n = "?";
@@ -68,8 +68,12 @@ namespace ClassicSlimes
                 for (int i = 0; i < arr.Length; i++)
                 {
                     var d = arr[i];
-                    if (d == null || seen.Add(d.Pointer)) { keep?.Add(d); continue; }
-                    if (keep == null) { keep = new List<SlimeDefinition>(arr.Length); for (int j = 0; j < i; j++) keep.Add(arr[j]); }
+                    if (d != null && seen.Add(d.Pointer)) { keep?.Add(d); continue; }
+                    if (keep == null)
+                    {
+                        keep = new List<SlimeDefinition>(arr.Length);
+                        for (int j = 0; j < i; j++) if (arr[j] != null) keep.Add(arr[j]);
+                    }
                 }
                 if (keep == null) return;
                 if (Removed == 0) ClassicSlimesMod.Log.Msg($"[defs] dropped {arr.Length - keep.Count} duplicate SlimeDefinitions.Slimes entries (double registration) - further cases are silent");
@@ -153,7 +157,9 @@ namespace ClassicSlimes
                 if (otherId == null) return;
                 var qs = __instance.GetComponent<QuicksilverSlime>();
                 if (qs == null) return;
-                var rad = SlimeFactory.Spec("Rad")?.Plort ?? CottonLibrary.Library.GetPlort("PhosphorPlort");
+                var radSpec = SlimeFactory.Spec("Rad");
+                var rad = radSpec != null ? radSpec.Plort : null;
+                if (rad == null) rad = CottonLibrary.Library.GetPlort("PhosphorPlort");
                 if (rad != null && otherId == rad) qs.Overcharge(60f);
                 else if (otherId.IsPlort) qs.Overcharge(15f);
             }
@@ -251,12 +257,13 @@ namespace ClassicSlimes
     [HarmonyPatch]
     static class GordoSnareBaitPatch
     {
-        static readonly Dictionary<IntPtr, IdentifiableType> _lastBait = new();
+        static readonly Dictionary<int, Vector3> _origBaitScales = new();
 
-        internal static void ClearSession() => _lastBait.Clear();
+        internal static void ClearSession() => _origBaitScales.Clear();
 
         static void EnsureSnareFoodGroup(GordoSnare snare)
         {
+            if (!Cfg.EnableFoods.Value) return;
             var fg = snare != null ? snare.FoodTypeGroup : null;
             if (fg == null) return;
             foreach (var f in Foods.All)
@@ -283,8 +290,6 @@ namespace ClassicSlimes
                 var ida = snare.Bait.GetComponentInChildren<IdentifiableActor>(true);
                 if (ida != null) baitType = ida.identType;
             }
-            if (baitType != null) _lastBait[snare.Pointer] = baitType;
-            else { _lastBait.Remove(snare.Pointer); return; }
             if (baitType == null || baitType.prefab == null) return;
             Foods.FixLemon(baitType.prefab, false);
             var baitGo = snare.Bait;
@@ -309,6 +314,8 @@ namespace ClassicSlimes
                 if (bMr.sharedMaterial == null || bMr.sharedMaterials == null || bMr.sharedMaterials.Length == 0)
                     bMr.sharedMaterials = srcMr.sharedMaterials;
                 bMr.enabled = true;
+                int bid = baitGo.GetInstanceID();
+                if (!_origBaitScales.ContainsKey(bid)) _origBaitScales[bid] = baitGo.transform.localScale;
                 bool isOurs = Foods.All.Exists(x => x.Type == baitType);
                 if (isOurs)
                 {
@@ -316,6 +323,10 @@ namespace ClassicSlimes
                     var ps = baitGo.transform.parent != null ? baitGo.transform.parent.lossyScale : Vector3.one;
                     if (ps.x > 1e-4f && ps.y > 1e-4f && ps.z > 1e-4f)
                         baitGo.transform.localScale = new Vector3(ws.x / ps.x, ws.y / ps.y, ws.z / ps.z);
+                }
+                else if (_origBaitScales.TryGetValue(bid, out var origScale))
+                {
+                    baitGo.transform.localScale = origScale;
                 }
             }
             foreach (var cmr in baitGo.GetComponentsInChildren<MeshRenderer>(true))
@@ -412,7 +423,13 @@ namespace ClassicSlimes
         [HarmonyPrefix, HarmonyPatch(typeof(PediaDirector), nameof(PediaDirector.Unlock), typeof(IdentifiableType), typeof(bool))]
         static void PreUnlockIdent(PediaDirector __instance, IdentifiableType __0)
         {
-            try { if (__instance != null && __0 != null) Foods.EnsurePediaDirectorLinks(); } catch { }
+            try
+            {
+                if (__instance == null || __0 == null) return;
+                if (__instance._identDict == null || !__instance._identDict.ContainsKey(__0))
+                    Foods.EnsurePediaDirectorLinks();
+            }
+            catch { }
         }
 
         static void UnlockFoodIfNeeded(IdentifiableType t)
@@ -455,11 +472,17 @@ namespace ClassicSlimes
         {
             if (eat.GetComponentInParent<GordoSnare>() != null) return true;
             var pos = eat.transform.position;
-            foreach (var snare in UnityEngine.Object.FindObjectsOfType<GordoSnare>())
+            foreach (var snare in UnityEngine.Object.FindObjectsOfType<GordoSnare>(true))
             {
-                if (snare == null || !snare.gameObject.activeInHierarchy) continue;
-                if ((snare.transform.position - pos).sqrMagnitude <= 9f) return true;
-                try { if (snare._model != null && snare._model.gordoTypeId == gordoType && !snare.HasSnaredGordo()) return true; } catch { }
+                if (snare == null) continue;
+                float sqr = (snare.transform.position - pos).sqrMagnitude;
+                if (sqr <= 9f) return true;
+                try
+                {
+                    if (sqr <= 25f && snare._model != null && snare._model.gordoTypeId == gordoType && !snare.HasSnaredGordo())
+                        return true;
+                }
+                catch { }
             }
             return false;
         }
@@ -533,7 +556,7 @@ namespace ClassicSlimes
         {
             try
             {
-                if (!Cfg.EnableFoods.Value || __instance == null || __instance.baitTypeId == null) return;
+                if (!Cfg.EnableFoods.Value || !Cfg.ClassicGordos.Value || __instance == null || __instance.baitTypeId == null) return;
                 string key = __instance.baitTypeId.name switch
                 {
                     "OcaocaVeggie" => "Rad",
@@ -541,11 +564,60 @@ namespace ClassicSlimes
                     "ParsnipVeggie" => "Mosaic",
                     _ => null
                 };
-                if (key == null || !Gordos.Types.TryGetValue(key, out var gordoType) || gordoType == null || gordoType.prefab == null) return;
-                bool master = (__instance.ident?.name ?? "").IndexOf("Master", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (key == null || SlimeFactory.Spec(key)?.Def == null) return;
+                if (!Gordos.Types.TryGetValue(key, out var gordoType) || gordoType == null || gordoType.prefab == null) return;
+                var ld = GameContext.Instance != null ? GameContext.Instance.LookupDirector : null;
+                if (ld == null || ld._gordoDict == null || !ld._gordoDict.ContainsKey(gordoType)) return;
+                bool master = (U.Alive(__instance.ident) ? __instance.ident.name : "").IndexOf("Master", StringComparison.OrdinalIgnoreCase) >= 0;
                 if (master || U.Rng.NextDouble() < 0.45) __result = gordoType;
             }
             catch { }
+        }
+    }
+
+    /// <summary>
+    /// Guards GordoSnare against load-only disabled classic gordo stubs (whose prefab is intentionally null)
+    /// so loading a save with a snared disabled classic gordo never throws ArgumentNullException in Instantiate(null).
+    /// </summary>
+    [HarmonyPatch(typeof(GordoSnare), nameof(GordoSnare.SetModel))]
+    static class GordoSnareSetModelNullPrefabGuardPatch
+    {
+        static void Prefix(Il2CppMonomiPark.SlimeRancher.DataModel.GadgetModel model)
+        {
+            try
+            {
+                var sm = model != null ? model.TryCast<Il2CppMonomiPark.SlimeRancher.DataModel.SnareModel>() : null;
+                if (sm == null) return;
+                var gt = sm.gordoTypeId;
+                if (U.Alive(gt) && !U.Alive(gt.prefab))
+                {
+                    ClassicSlimesMod.Log.Warning($"[gordo] cleared snared gordo '{gt.name}' on GordoSnare (disabled stub has no prefab)");
+                    sm.gordoTypeId = null;
+                    sm.gordoEatenCount = 0;
+                }
+                var bt = sm.baitTypeId;
+                if (U.Alive(bt) && !U.Alive(bt.prefab))
+                {
+                    ClassicSlimesMod.Log.Warning($"[gordo] cleared snare bait '{bt.name}' on GordoSnare (no prefab)");
+                    sm.baitTypeId = null;
+                }
+            }
+            catch { }
+        }
+    }
+
+    [HarmonyPatch(typeof(GordoSnare), nameof(GordoSnare.SnareGordo))]
+    static class GordoSnareSnareGordoNullPrefabGuardPatch
+    {
+        static bool Prefix(IdentifiableType gordoType)
+        {
+            try
+            {
+                if (!U.Alive(gordoType) || !U.Alive(gordoType.prefab))
+                    return false;
+            }
+            catch { }
+            return true;
         }
     }
 }

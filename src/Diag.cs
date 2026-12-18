@@ -119,17 +119,19 @@ namespace ClassicSlimes
                     sb.AppendLine();
                 });
             }
-            if (pink != null)
+            if (pink != null && pink.AppearancesDefault != null && pink.AppearancesDefault.Length > 0 && pink.AppearancesDefault[0]?._structures != null)
             {
                 foreach (var st in pink.AppearancesDefault[0]._structures)
-                    foreach (var m in st.DefaultMaterials) Try(sb, "matvals", () => DumpMatValues(sb, m));
+                    if (st?.DefaultMaterials != null)
+                        foreach (var m in st.DefaultMaterials) Try(sb, "matvals", () => DumpMatValues(sb, m));
             }
             foreach (var nm in new[] { "Phosphor", "Hyper", "Sloomber", "Crystal", "Twin", "Gold", "Puddle", "Fire", "Shadow" })
             {
                 var d = defs.FirstOrDefault(x => x != null && x.name == nm);
-                if (d == null) continue;
+                if (d == null || d.AppearancesDefault == null || d.AppearancesDefault.Length == 0 || d.AppearancesDefault[0]?._structures == null) continue;
                 foreach (var st in d.AppearancesDefault[0]._structures)
-                    foreach (var m in st.DefaultMaterials) Try(sb, "matvals", () => DumpMatValues(sb, m));
+                    if (st?.DefaultMaterials != null)
+                        foreach (var m in st.DefaultMaterials) Try(sb, "matvals", () => DumpMatValues(sb, m));
             }
             Write("shaders.txt", sb);
 
@@ -368,9 +370,12 @@ namespace ClassicSlimes
             {
                 var p = sc.Player;
                 sb.AppendLine("== PLAYER " + N(p));
-                if (p != null) DumpHierarchy(sb, p.transform, "", 0, true);
-                var ra = p.GetComponentInChildren<PlayerRadAbsorber>(true);
-                sb.AppendLine($"RADABSORBER {(ra != null ? ra.name + " src=" + N(ra._damageSource) + " audio=" + N(ra.RadAudio) : "none")} rad={sc.PlayerState.GetCurrRad()} hp={sc.PlayerState.GetCurrHealth()}/{sc.PlayerState.GetMaxHealth()}");
+                if (p != null)
+                {
+                    DumpHierarchy(sb, p.transform, "", 0, true);
+                    var ra = p.GetComponentInChildren<PlayerRadAbsorber>(true);
+                    sb.AppendLine($"RADABSORBER {(ra != null ? ra.name + " src=" + N(ra._damageSource) + " audio=" + N(ra.RadAudio) : "none")} rad={sc.PlayerState.GetCurrRad()} hp={sc.PlayerState.GetCurrHealth()}/{sc.PlayerState.GetMaxHealth()}");
+                }
             });
             Try(sb, "spawners", () =>
             {

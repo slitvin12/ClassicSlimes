@@ -182,9 +182,8 @@ namespace ClassicSlimes
                         if (!srcMat.HasProperty(prop)) continue;
                         var rawTex = srcMat.GetTexture(prop);
                         var tx = rawTex != null ? rawTex.TryCast<Texture2D>() : null;
-                        if (tx != null && tx.width >= 256)
+                        if (U.Alive(tx) && tx.width >= 256 && tx.wrapMode == TextureWrapMode.Repeat)
                         {
-                            try { tx.wrapMode = TextureWrapMode.Repeat; } catch { }
                             sourceTag = $"native-Mat:{mn}.{prop}";
                             return tx;
                         }
@@ -198,9 +197,8 @@ namespace ClassicSlimes
                 {
                     foreach (var tx in all)
                     {
-                        if (tx == null || tx.width < 256) continue;
+                        if (!U.Alive(tx) || tx.width < 256 || tx.wrapMode != TextureWrapMode.Repeat) continue;
                         if (!string.Equals(tx.name, want, StringComparison.OrdinalIgnoreCase)) continue;
-                        try { tx.wrapMode = TextureWrapMode.Repeat; } catch { }
                         sourceTag = $"native-Tex:{tx.name}";
                         return tx;
                     }
@@ -919,7 +917,7 @@ namespace ClassicSlimes
             try
             {
                 byte[] bytes = Res.Bytes("classic_island_manifest.json");
-                if (bytes == null)
+                if (bytes == null && Diag.Enabled)
                 {
                     string ext = @"D:\SR2ModDev\_xfer\classic_island_manifest.json";
                     if (File.Exists(ext)) bytes = File.ReadAllBytes(ext);
@@ -1644,7 +1642,8 @@ namespace ClassicSlimes
             if (string.IsNullOrEmpty(decorName) || IsBannedSpireOrTeardropTree(decorName)) return null;
             if (_sanitizedTemplates.TryGetValue(decorName, out var cached))
             {
-                if (cached != null && HasHealthyMaterials(cached)) return cached;
+                if (U.Alive(cached) && HasHealthyMaterials(cached)) return cached;
+                if (U.Alive(cached)) { try { Object.Destroy(cached); } catch { } }
                 _sanitizedTemplates.Remove(decorName);
             }
 

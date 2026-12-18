@@ -482,8 +482,10 @@ namespace ClassicSlimes
 
         public static void ScrollExtraDomeNormals(Vector2 ofs)
         {
-            foreach (var m in new[] { _radDome0, _radLargoDome0, _gordoDome, _gordoDomeRad })
-                if (m != null && m.HasProperty("_NormalMap")) m.SetTextureOffset("_NormalMap", ofs);
+            if (_radDome0 != null && _radDome0.HasProperty("_NormalMap")) _radDome0.SetTextureOffset("_NormalMap", ofs);
+            if (_radLargoDome0 != null && _radLargoDome0.HasProperty("_NormalMap")) _radLargoDome0.SetTextureOffset("_NormalMap", ofs);
+            if (_gordoDome != null && _gordoDome.HasProperty("_NormalMap")) _gordoDome.SetTextureOffset("_NormalMap", ofs);
+            if (_gordoDomeRad != null && _gordoDomeRad.HasProperty("_NormalMap")) _gordoDomeRad.SetTextureOffset("_NormalMap", ofs);
         }
 
         public static Material RadMoteRadiantMat

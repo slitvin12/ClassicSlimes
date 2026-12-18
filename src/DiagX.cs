@@ -133,6 +133,7 @@ namespace ClassicSlimes
                     sb.AppendLine($"WILD {sr.gameObject.scene.name}/{sr.name} def={N(d)} [{(d?._resources == null ? "" : string.Join(",", d._resources.Select(e => N(e.ResourceIdentifiableType) + ":" + e.Weight)))}]");
                 }
             });
+            System.IO.Directory.CreateDirectory(Diag.Dir);
             System.IO.File.WriteAllText(System.IO.Path.Combine(Diag.Dir, "diagx.txt"), sb.ToString());
             ClassicSlimesMod.Log.Msg($"[diag] wrote diagx.txt ({sb.Length} chars)");
         }

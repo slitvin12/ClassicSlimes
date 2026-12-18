@@ -342,22 +342,147 @@ namespace ClassicSlimes
 
         public class PhaseLemon { public GameObject Go, HoloGo; public IntPtr Ptr; public MeshRenderer Solid; public ResourceCycle Rc; public float Next; public bool On, Seen, Ripe; }
 
+        internal static void EnsureResourceGrowerPersistence()
+        {
+            try
+            {
+                var gc = GameContext.Instance;
+                var asd = U.Alive(gc) ? gc.AutoSaveDirector : null;
+                var srt = U.Alive(asd) ? asd._saveReferenceTranslation : null;
+                var rgt = srt != null ? srt._resourceGrowerTranslation : null;
+                if (rgt == null) return;
+                var raw = rgt.RawLookupDictionary;
+                var tbl = rgt.InstanceLookupTable;
+                if (raw == null && tbl == null) return;
+
+                var ourTypes = new HashSet<IntPtr>();
+                foreach (var f in All)
+                    if (U.Alive(f.Type)) ourTypes.Add(f.Type.Pointer);
+                if (U.Alive(_phase)) ourTypes.Add(_phase.Pointer);
+                if (ourTypes.Count == 0) return;
+
+                var candidates = new Dictionary<IntPtr, ResourceGrowerDefinition>();
+                void Collect(ResourceGrowerDefinition d)
+                {
+                    if (!U.Alive(d) || _mine.Contains(d.GetInstanceID())) return;
+                    candidates[d.Pointer] = d;
+                }
+                foreach (var d in Resources.FindObjectsOfTypeAll<ResourceGrowerDefinition>())
+                    Collect(d);
+
+                // Also scan garden plot Plantable prefabs (normal + deluxe) in case a grower asset isn't loaded globally yet
+                try
+                {
+                    var ld = U.Alive(gc) ? gc.LookupDirector : null;
+                    var gardenPrefab = U.Alive(ld) ? ld.GetPlotPrefab(LandPlot.Id.GARDEN) : null;
+                    if (U.Alive(gardenPrefab))
+                    {
+                        var catcher = gardenPrefab.GetComponentInChildren<GardenCatcher>(true);
+                        var slots = U.Alive(catcher) ? catcher.Plantable : null;
+                        if (slots != null)
+                        {
+                            for (int i = 0; i < slots.Length; i++)
+                            {
+                                var slot = slots[i];
+                                if (slot == null) continue;
+                                foreach (var pp in new[] { slot.PlantedPrefab, slot.DeluxePlantedPrefab })
+                                {
+                                    if (!U.Alive(pp)) continue;
+                                    var srs = pp.GetComponentsInChildren<SpawnResource>(true);
+                                    if (srs == null) continue;
+                                    for (int j = 0; j < srs.Length; j++)
+                                        if (U.Alive(srs[j])) Collect(srs[j]._resourceGrowerDefinition);
+                                }
+                            }
+                        }
+                    }
+                }
+                catch { }
+
+                bool MatchesOurFood(ResourceGrowerDefinition def)
+                {
+                    var prim = def._primaryResourceType;
+                    if (U.Alive(prim) && ourTypes.Contains(prim.Pointer)) return true;
+                    var res = def._resources;
+                    if (res != null)
+                    {
+                        for (int i = 0; i < res.Length; i++)
+                        {
+                            var rt = res[i]?.ResourceIdentifiableType;
+                            if (U.Alive(rt) && ourTypes.Contains(rt.Pointer)) return true;
+                        }
+                    }
+                    return false;
+                }
+
+                var cfgGrowers = U.Alive(asd._configuration) ? asd._configuration._resourceGrowers : null;
+                var cfgItems = U.Alive(cfgGrowers) ? cfgGrowers.items : null;
+
+                var missingTable = new List<string>();
+                int added = 0;
+                foreach (var def in candidates.Values)
+                {
+                    if (!MatchesOurFood(def)) continue;
+                    string pid = def._persistenceId;
+                    if (string.IsNullOrEmpty(pid))
+                    {
+                        pid = "ResourceGrowerDefinition." + def.name;
+                        def._persistenceId = pid;
+                    }
+                    if (cfgItems != null && !cfgItems.Contains(def))
+                    {
+                        cfgItems.Add(def);
+                        added++;
+                    }
+                    if (raw != null && !raw.ContainsKey(pid))
+                    {
+                        raw.TryAdd(pid, def);
+                        added++;
+                    }
+                    if (tbl != null && tbl._primaryIndex != null && tbl._reverseIndex != null
+                        && !tbl._reverseIndex.ContainsKey(pid) && !missingTable.Contains(pid))
+                    {
+                        missingTable.Add(pid);
+                    }
+                }
+                if (missingTable.Count > 0 && tbl != null && tbl._primaryIndex != null && tbl._reverseIndex != null)
+                {
+                    int baseLen = tbl._primaryIndex.Length;
+                    var allIds = new List<string>(baseLen + missingTable.Count);
+                    for (int i = 0; i < baseLen; i++) allIds.Add(tbl._primaryIndex[i]);
+                    for (int j = 0; j < missingTable.Count; j++)
+                    {
+                        allIds.Add(missingTable[j]);
+                        tbl._reverseIndex.TryAdd(missingTable[j], baseLen + j);
+                    }
+                    tbl._primaryIndex = Gc.Strings(allIds);
+                    added += missingTable.Count;
+                }
+                if (added > 0 && Diag.Enabled)
+                    ClassicSlimesMod.Log.Msg($"[food] registered {added} SR1 ResourceGrowerDefinition persistence entries");
+            }
+            catch (Exception e) { ClassicSlimesMod.Log.Warning("EnsureResourceGrowerPersistence: " + e.Message); }
+        }
+
         internal static void ClearPhaseFromIgnoreOnLoad(Il2CppMonomiPark.SlimeRancher.DataModel.GameModel gm)
         {
             if (gm == null || _phase == null) return;
             try
             {
-                if (Cfg.EnableFoods.Value && Cfg.PhaseLemonTrees.Value && gm.ignoreOnLoad != null)
+                if (Cfg.EnableFoods.Value && Cfg.PhaseLemonTrees.Value)
                 {
-                    gm.ignoreOnLoad._memberTypes?.Remove(_phase);
-                    var rt = gm.ignoreOnLoad.GetRuntimeObject();
-                    if (rt != null && rt.IsMember(_phase))
+                    if (gm.ignoreOnLoad != null)
                     {
-                        rt._memberTypes?.Remove(_phase);
-                        rt._memberIndices?.Remove(_phase);
+                        gm.ignoreOnLoad._memberTypes?.Remove(_phase);
+                        var rt = gm.ignoreOnLoad.GetRuntimeObject();
+                        if (rt != null && rt.IsMember(_phase))
+                        {
+                            rt._memberTypes?.Remove(_phase);
+                            rt._memberIndices?.Remove(_phase);
+                        }
                     }
+                    gm.phaseLemonIdent = _phase;
                 }
-                if (_phase != null) gm.phaseLemonIdent = _phase;
             }
             catch { }
         }
@@ -385,6 +510,7 @@ namespace ClassicSlimes
             }
             if (p == null) return;
             if (p.hideFlags == HideFlags.None) p.hideFlags = HideFlags.DontUnloadUnusedAsset;
+            if (p.prefab != null) MakePhaseIntangible(p.prefab);
             string refId = string.IsNullOrEmpty(p.referenceId) ? "IdentifiableType." + p.name : p.referenceId;
             p.referenceId = refId;
             Invoke("INTERNAL_SetupLoadForIdent", refId, p);
@@ -416,6 +542,7 @@ namespace ClassicSlimes
             }
             if (p == null || p.prefab == null) { ClassicSlimesMod.Log.Warning($"phase lemon: LemonPhase not found ({(p == null ? "no type" : "no prefab")})"); return; }
             if (p.hideFlags == HideFlags.None) p.hideFlags = HideFlags.DontUnloadUnusedAsset;
+            if (p.prefab != null) MakePhaseIntangible(p.prefab);
             string refId = string.IsNullOrEmpty(p.referenceId) ? "IdentifiableType." + p.name : p.referenceId;
             p.referenceId = refId;
             Invoke("INTERNAL_SetupLoadForIdent", refId, p);   // saves may hold phasing lemons, also after the trees are turned off
@@ -743,6 +870,15 @@ namespace ClassicSlimes
             if (Diag.Enabled && _phaseLog++ < 12)
                 ClassicSlimesMod.Log.Msg($"[phaselemon] {t.name} layer={go.layer} hit {tree.Sr.name}: ripe joint={(joint != null ? joint.name : "none")} body={(body != null ? body.name : "-")}");
             if (body == null || body.gameObject == null || !body.gameObject.activeInHierarchy) return;
+            Vector3 pos = joint.transform.position;
+            Quaternion rot = joint.transform.rotation;
+            Vector3 fruitPos = go.transform.position;
+            var reg = tree.Sr.GetComponentInParent<Il2CppMonomiPark.SlimeRancher.Regions.Region>();
+            var sg = U.Alive(reg) ? reg.SceneGroup : null;
+            // Spawn the real Phase Lemon BEFORE marking fruit consumed or destroying the intangible phase fruit
+            // so a failed spawn (e.g. during scene transition) never blacklists the fruit or deletes both atomically.
+            var lemon = SpawnActor(_lemon, pos, rot, sg);
+            if (lemon == null) return;
             tree.NextSwapAt = now + 0.18f;
             tree.ConsumedUntil[goPtr] = now + 2.5f;
             _globalConsumedFruits[goPtr] = now + 3.0f;
@@ -752,36 +888,28 @@ namespace ClassicSlimes
                 foreach (var kv in _globalConsumedFruits) if (kv.Value <= now) expired.Add(kv.Key);
                 foreach (var k in expired) _globalConsumedFruits.Remove(k);
             }
-            Vector3 pos = joint.transform.position;
-            Quaternion rot = joint.transform.rotation;
-            Vector3 fruitPos = go.transform.position;
             bool prevSwap = _swappingPhaseLemon;
             _swappingPhaseLemon = true;
             try
             {
-                try { body.GetComponent<ResourceCycle>()?.DetachFromJoint(); } catch { }
+                try { var brc = body.GetComponent<ResourceCycle>(); if (U.Alive(brc)) brc.DetachFromJoint(); } catch { }
                 try { joint.connectedBody = null; } catch { }
                 CoopCompat.DestroySharedActor(body.gameObject, "ClassicSlimes.LemonPhasor", false);
             }
             finally { _swappingPhaseLemon = prevSwap; }
-            var sg = tree.Sr.GetComponentInParent<Il2CppMonomiPark.SlimeRancher.Regions.Region>()?.SceneGroup;
-            var lemon = SpawnActor(_lemon, pos, rot, sg);
-            if (lemon != null)
+            try { FixLemon(lemon, false); } catch { }
+            ClassicIslandSpawns.PrepareFoodActor(lemon);
+            try
             {
-                FixLemon(lemon, false);
-                ClassicIslandSpawns.PrepareFoodActor(lemon);
-                try
+                var rc = lemon.GetComponent<ResourceCycle>();
+                if (rc != null)
                 {
-                    var rc = lemon.GetComponent<ResourceCycle>();
-                    if (rc != null)
-                    {
-                        if (rc.GetState() != ResourceCycle.State.EDIBLE) rc.MakeEdible();
-                        var lrb = lemon.GetComponent<Rigidbody>();
-                        if (lrb != null) rc.Eject(lrb);
-                    }
+                    if (rc.GetState() != ResourceCycle.State.EDIBLE) rc.MakeEdible();
+                    var lrb = lemon.GetComponent<Rigidbody>();
+                    if (lrb != null) rc.Eject(lrb);
                 }
-                catch (Exception e) { ClassicSlimesMod.Log.Warning("phase lemon eject: " + e.Message); }
             }
+            catch (Exception e) { ClassicSlimesMod.Log.Warning("phase lemon eject: " + e.Message); }
             PlayFx(_phaseInFx != null ? _phaseInFx : _phaseOutFx, pos);
             PlayFx(_phaseOutFx, fruitPos);
             CoopCompat.DestroyPhaseFruit(go);
@@ -1060,8 +1188,8 @@ namespace ClassicSlimes
         }
 
         // ------------------------------------------------------------------ wild patches / trees
-        static readonly Dictionary<(IntPtr, string), ResourceGrowerDefinition> _clones = new();
-        static readonly HashSet<IntPtr> _mine = new();
+        static readonly Dictionary<(int, string), ResourceGrowerDefinition> _clones = new();
+        static readonly HashSet<int> _mine = new();
         public static readonly Dictionary<string, int> Added = new();
 
         static bool InGroup(IdentifiableTypeGroup g, IdentifiableType t) { try { return g != null && t != null && g.IsMember(t); } catch { return false; } }
@@ -1077,7 +1205,8 @@ namespace ClassicSlimes
                 catch (Exception e) { ClassicSlimesMod.Log.Warning("phase lemon grower: " + e.Message); }
             }
             if (!Cfg.WildFoods.Value) return;
-            if (_mine.Contains(def.Pointer)) return;
+            int defId = def.GetInstanceID();
+            if (_mine.Contains(defId)) return;
             string scene = sr.gameObject.scene.name?.ToLowerInvariant() ?? "";
             if (sr.GetComponentInParent<LandPlot>() != null) return;
             var res = def._resources;
@@ -1105,15 +1234,15 @@ namespace ClassicSlimes
             if (pick == null) return;
             bool phase = pick.Ident == "LemonFruit" && _phase != null && Cfg.PhaseLemonTrees.Value;
             var grow = phase ? _phase : pick.Type;
-            if (!_clones.TryGetValue((def.Pointer, grow.name), out var clone) || clone == null)
+            if (!_clones.TryGetValue((defId, grow.name), out var clone) || clone == null)
             {
                 clone = Object.Instantiate(def);
                 clone.name = def.name + "_" + grow.name;
                 clone.hideFlags = HideFlags.DontUnloadUnusedAsset;
                 clone._primaryResourceType = pick.Type;
                 clone._resources = Gc.Array(new[] { new Entry { ResourceIdentifiableType = grow, Weight = 1f, MinimumAmount = 0 } });
-                _clones[(def.Pointer, grow.name)] = clone;
-                _mine.Add(clone.Pointer);
+                _clones[(defId, grow.name)] = clone;
+                _mine.Add(clone.GetInstanceID());
             }
             sr._resourceGrowerDefinition = clone;
             string k = scene + ":" + pick.Ident;
@@ -1239,6 +1368,16 @@ namespace ClassicSlimes
         static void Prefix(Il2CppMonomiPark.SlimeRancher.DataModel.GameModel __instance)
         {
             try { Foods.ClearPhaseFromIgnoreOnLoad(__instance); }
+            catch { }
+        }
+    }
+
+    [HarmonyPatch(typeof(Il2CppMonomiPark.SlimeRancher.SaveReferenceTranslation), nameof(Il2CppMonomiPark.SlimeRancher.SaveReferenceTranslation.CreateLoadReferenceTranslation))]
+    static class CreateLoadReferenceTranslationGrowerPatch
+    {
+        static void Prefix()
+        {
+            try { Foods.EnsureResourceGrowerPersistence(); }
             catch { }
         }
     }

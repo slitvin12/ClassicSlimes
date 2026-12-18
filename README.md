@@ -1,16 +1,16 @@
 <p align="center">
-  <a href="https://slitvin12.github.io/ClassicSlimes/"><img src="docs/media/banner.webp" width="100%" alt="Classic Slimes 1.4.0 — мод для Slime Rancher 2"></a>
+  <a href="https://slitvin12.github.io/ClassicSlimes/"><img src="docs/media/banner.webp" width="100%" alt="Classic Slimes 1.4.1 — мод для Slime Rancher 2"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/slitvin12/ClassicSlimes/releases/download/v1.4.0/ClassicSlimes-1.4.0-with-CottonForge-0.3.3.zip"><img src="docs/media/btn-download.png" width="35%" alt="Скачать Classic Slimes v1.4.0 с CottonForge"></a>
+  <a href="https://github.com/slitvin12/ClassicSlimes/releases/download/v1.4.1/ClassicSlimes-1.4.1-with-CottonForge-0.3.3.zip"><img src="docs/media/btn-download.png" width="35%" alt="Скачать Classic Slimes v1.4.1 с CottonForge"></a>
   <a href="https://slitvin12.github.io/ClassicSlimes/#watch"><img src="docs/media/btn-watch.png" width="26%" alt="Смотреть трейлер, 40 секунд"></a>
   <a href="https://slitvin12.github.io/ClassicSlimes/"><img src="docs/media/btn-site.png" width="29%" alt="Открыть сайт мода"></a>
 </p>
 
 <p align="center">
   <strong>Пять слаймов из первой части, 63 ларго, три гордо и целый остров для Slime Rancher 2.</strong><br>
-  <a href="#установка">Установка</a> · <a href="https://github.com/slitvin12/ClassicSlimes/releases/tag/v1.4.0">Релиз 1.4.0</a> · <a href="docs/MANUAL.md">Полное руководство</a> · <a href="https://slitvin12.github.io/ClassicSlimes/?lang=en" lang="en">English</a>
+  <a href="#установка">Установка</a> · <a href="https://github.com/slitvin12/ClassicSlimes/releases/tag/v1.4.1">Релиз 1.4.1</a> · <a href="docs/MANUAL.md">Полное руководство</a> · <a href="https://slitvin12.github.io/ClassicSlimes/?lang=en" lang="en">English</a>
 </p>
 
 ## Остров Классики
@@ -42,7 +42,7 @@
 
 1. Закрой игру и сделай копию сохранений. Если уже есть папка `UserData\ClassicSlimes`, скопируй и её.
 2. Установи MelonLoader. Запусти игру один раз и закрой, чтобы появилась папка `Mods`.
-3. [Скачай ZIP с модом и CottonForge 0.3.3](https://github.com/slitvin12/ClassicSlimes/releases/download/v1.4.0/ClassicSlimes-1.4.0-with-CottonForge-0.3.3.zip) (28,0 МБ). Распакуй оба файла прямо в `Slime Rancher 2\Mods`. При обновлении замени старые версии.
+3. [Скачай ZIP с модом и CottonForge 0.3.3](https://github.com/slitvin12/ClassicSlimes/releases/download/v1.4.1/ClassicSlimes-1.4.1-with-CottonForge-0.3.3.zip) (26,7 МБ). Распакуй оба файла прямо в `Slime Rancher 2\Mods`. При обновлении замени старые версии.
 4. Запусти игру. В первый раз создание ларго может занять ещё около десяти секунд.
 
 ```text
@@ -55,7 +55,7 @@ Slime Rancher 2/
 <details>
 <summary><b>Как проверить, что мод загрузился?</b></summary>
 
-В `MelonLoader\Latest.log` найди `Classic Slimes v1.4.0` и `CottonForge 0.3.3`. В папке `Mods` должна быть только одна версия `CottonLibrary.dll`. Контрольные суммы опубликованы в [SHA256SUMS.txt](https://github.com/slitvin12/ClassicSlimes/releases/download/v1.4.0/SHA256SUMS.txt).
+В `MelonLoader\Latest.log` найди `Classic Slimes v1.4.1` и `CottonForge 0.3.3`. В папке `Mods` должна быть только одна версия `CottonLibrary.dll`. Контрольные суммы опубликованы в [SHA256SUMS.txt](https://github.com/slitvin12/ClassicSlimes/releases/download/v1.4.1/SHA256SUMS.txt).
 
 </details>
 

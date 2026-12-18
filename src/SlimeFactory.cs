@@ -191,7 +191,7 @@ namespace ClassicSlimes
                 RegisterGroupByName("PlortGroupDroneExplorer", s.Plort);
             }
 
-            s.Def = Library.CreateSlimeDef(s.Name, s.Ammo, icon, UnityEngine.Object.Instantiate(pink.AppearancesDefault[0]), s.Name + "Default", "SlimeDefinition." + s.Name, s.Largo, s.LargoSettings);
+            s.Def = Library.CreateSlimeDef(s.Name, s.Ammo, icon, pink.AppearancesDefault[0], s.Name + "Default", "SlimeDefinition." + s.Name, s.Largo, s.LargoSettings);
             var def = s.Def;
             def.localizedName = Library.CreateLocalizedString("l." + s.Key + "_slime");
             var obj = Library.CreatePrefab("slime" + s.Name, pink.prefab);
@@ -204,7 +204,7 @@ namespace ClassicSlimes
             app.SetSplatColor();
             app._icon = icon;
 
-            def.Diet.MajorFoodIdentifiableTypeGroups = new Il2CppReferenceArray<IdentifiableTypeGroup>(s.FoodGroups.Where(g => g != null).ToArray());
+            def.Diet.MajorFoodIdentifiableTypeGroups = Gc.Array(s.FoodGroups.Where(g => g != null).ToArray());
             if (s.Plort != null) def.AddProduceIdent(s.Plort);
             def.Diet.FavoriteProductionCount = 2;
             var fav = s.FoodGroups.Length > 0 ? FindIdent(s.FavoriteHints, s.FoodGroups[0]) : null;
@@ -217,10 +217,10 @@ namespace ClassicSlimes
             var toy = FindIdent(s.ToyHints, null, true);
             if (toy != null)
             {
-                def.FavoriteToyIdents = new Il2CppReferenceArray<ToyDefinition>(new[] { toy.Cast<ToyDefinition>() });
+                def.FavoriteToyIdents = Gc.Array(new[] { toy.Cast<ToyDefinition>() });
                 ClassicSlimesMod.Log.Msg($"  {s.Name} favorite toy: {toy.name}");
             }
-            else def.FavoriteToyIdents = new Il2CppReferenceArray<ToyDefinition>(0);
+            else def.FavoriteToyIdents = Gc.Array(Array.Empty<ToyDefinition>());
             def.RefreshEatmap();
             if (s.Name != "Glitch") def.MakeVaccable();
             try

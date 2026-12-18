@@ -126,7 +126,7 @@ namespace ClassicSlimes
                 {
                     var arr = new SlimeAppearanceMaterials[prefabs.Length];
                     for (int i = 0; i < arr.Length; i++) arr[i] = em[Math.Min(i, em.Length - 1)];
-                    st.ElementMaterials = new Il2CppReferenceArray<SlimeAppearanceMaterials>(arr);
+                    st.ElementMaterials = Gc.Array(arr);
                 }
             }
             catch (Exception e) { ClassicSlimesMod.Log.Warning("ElementMaterials: " + e.Message); }
@@ -519,7 +519,7 @@ namespace ClassicSlimes
                 {
                     var obj = SkinnedObject(BodyTemplate(), "slime_quicksilver_LOD0", bodyMesh, BoneTop, BonesStd, true);
                     var nb = Structure(bodyStruct, "QuicksilverBody", EType.BODY, m, bodyStruct.SupportsFaces, obj);
-                    app._structures[0] = nb;
+                    Gc.Set(app._structures, 0, nb);
                 }
                 else SetBodyMaterial(app, m);
                 if (crestMesh != null)
@@ -540,7 +540,7 @@ namespace ClassicSlimes
                         var nf = SkinnedObject(faceObj, "slime_face_quicksilver_LOD0", proj, (int)faceObj.RootBone, null, false);
                         var face = Structure(fs, fs.Element.Name, EType.FACE, null, true, nf);
                         face.Element.MaterialInheritance = fs.Element.MaterialInheritance;
-                        app._structures[fi] = face;
+                        Gc.Set(app._structures, fi, face);
                     }
                 }
             }

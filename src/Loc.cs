@@ -50,8 +50,11 @@ namespace ClassicSlimes
 
         public static void NameLargo(SlimeDefinition d)
         {
-            if (_largo == null || d.BaseSlimes == null || d.BaseSlimes.Length != 2) return;
-            string a = d.BaseSlimes[0].name.ToLowerInvariant(), b = d.BaseSlimes[1].name.ToLowerInvariant();
+            if (_largo == null || d == null || d.BaseSlimes == null || d.BaseSlimes.Length != 2) return;
+            var b0 = d.BaseSlimes[0];
+            var b1 = d.BaseSlimes[1];
+            if (b0 == null || b1 == null) return;
+            string a = b0.name.ToLowerInvariant(), b = b1.name.ToLowerInvariant();
             if (_largo.TryGetValue($"l.{a}_{b}_largo", out var s) || _largo.TryGetValue($"l.{b}_{a}_largo", out s))
                 d.localizedName = s;
         }

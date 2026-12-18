@@ -76,7 +76,7 @@ namespace ClassicSlimes
         const float FogRevealDuration = 1.60f;
 
         static MelonLogger.Instance Log => ClassicSlimesMod.Log;
-        static bool Alive(Object o) => o != null && !o.WasCollected;
+        static bool Alive(Object o) => U.Alive(o);
 
         // Node definitions & runtime instances
         static readonly List<MapNodeState> _nodes = new();
@@ -272,7 +272,6 @@ namespace ClassicSlimes
 
         public static void Clear()
         {
-            CoopCompat.ClearSession();
             RestorePanBounds();
             DestroyMapOverlay();
             ClearWorldNodes();
@@ -382,7 +381,7 @@ namespace ClassicSlimes
             try
             {
                 byte[] bytes = Res.Bytes("classic_island_manifest.json");
-                if (bytes == null)
+                if (bytes == null && Diag.Enabled)
                 {
                     string ext = @"D:\SR2ModDev\_xfer\classic_island_manifest.json";
                     if (File.Exists(ext)) bytes = File.ReadAllBytes(ext);
@@ -525,14 +524,14 @@ namespace ClassicSlimes
                     return string.IsNullOrEmpty(sk) ? "" : SanitizeKey("coop_" + sk);
                 }
 
-                // Do not return "default" while on Main Menu or mid-transition before GameModel exists
+                // Do not return a fallback key while on Main Menu or mid-transition before GameModel exists
                 var sc = SceneContext.Instance;
-                if (sc == null || sc.WasCollected || sc.GameModel == null)
+                if (!U.Alive(sc) || sc.GameModel == null)
                     return "";
 
                 var gc = GameContext.Instance;
-                var asd = (gc != null && !gc.WasCollected) ? gc.AutoSaveDirector : null;
-                if (asd != null && !asd.WasCollected)
+                var asd = U.Alive(gc) ? gc.AutoSaveDirector : null;
+                if (U.Alive(asd))
                 {
                     try
                     {
@@ -552,7 +551,7 @@ namespace ClassicSlimes
                     }
                     catch { }
                 }
-                return "default";
+                return "";
             }
             catch { return ""; }
         }
@@ -748,6 +747,7 @@ namespace ClassicSlimes
         {
             if (Alive(_nativeTemplate) && ClassicIslandProps.HasHealthyMaterials(_nativeTemplate))
                 return true;
+            if (Alive(_nativeTemplate)) { try { Object.Destroy(_nativeTemplate); } catch { } }
             _nativeTemplate = null;
 
             try
@@ -1309,7 +1309,7 @@ namespace ClassicSlimes
             try
             {
                 string sparkKey = "IslandMapNodeSpark_" + node.Id;
-                if (!Visuals.Mats.TryGetValue(sparkKey, out var sparkMat) || sparkMat == null || sparkMat.WasCollected)
+                if (!Visuals.Mats.TryGetValue(sparkKey, out var sparkMat) || !U.Alive(sparkMat))
                 {
                     sparkMat = Mat.Clone(sparkKey, "Gold Slime Sparkle");
                     if (sparkMat != null)
@@ -1461,7 +1461,7 @@ namespace ClassicSlimes
                 var gc = GameContext.Instance;
                 var uid = gc != null ? gc.UIDirector : null;
                 var top = uid != null ? uid.TopStackableUI : null;
-                if (top == null || top.WasCollected) return false;
+                if (ReferenceEquals(top, null) || top.WasCollected) return false;
                 // HudUI is ALWAYS at the bottom of SR2's UIDirector stack during normal gameplay — NEVER block [E]!
                 if (top.TryCast<HudUI>() != null) return false;
                 var fake = top.TryCast<UIDisplayManager.FakeStackable>();
@@ -1483,7 +1483,7 @@ namespace ClassicSlimes
             var seen = new HashSet<IntPtr>();
             void AddAction(InputAction act)
             {
-                if (act == null || act.WasCollected) return;
+                if (ReferenceEquals(act, null) || act.WasCollected) return;
                 IntPtr ptr = act.Pointer;
                 if (ptr != IntPtr.Zero && seen.Add(ptr))
                     _interactActions.Add(act);
@@ -1492,23 +1492,23 @@ namespace ClassicSlimes
             try
             {
                 var gc = GameContext.Instance;
-                var idir = gc != null ? gc.InputDirector : null;
-                if (idir == null) return;
+                var idir = U.Alive(gc) ? gc.InputDirector : null;
+                if (!U.Alive(idir)) return;
 
                 var ctrl = idir.InputActionController;
                 if (ctrl != null)
                 {
                     InputEvent ev = _nativeInteractEvent;
-                    if (ev == null || ev.WasCollected)
+                    if (!U.Alive(ev))
                     {
                         try
                         {
-                            if (ctrl.TryFindEvent("Interact", out var found) && found != null)
+                            if (ctrl.TryFindEvent("Interact", out var found) && U.Alive(found))
                                 ev = found;
                         }
                         catch { }
                     }
-                    if (ev != null && !ev.WasCollected)
+                    if (U.Alive(ev))
                     {
                         try
                         {
@@ -1536,9 +1536,9 @@ namespace ClassicSlimes
             try
             {
                 var gc = GameContext.Instance;
-                var idir = (gc != null && !gc.WasCollected) ? gc.InputDirector : null;
-                var mainMap = (idir != null && !idir.WasCollected) ? idir._mainGame.Map : null;
-                if (mainMap != null && !mainMap.WasCollected && !mainMap.enabled)
+                var idir = U.Alive(gc) ? gc.InputDirector : null;
+                var mainMap = U.Alive(idir) ? idir._mainGame.Map : null;
+                if (!ReferenceEquals(mainMap, null) && !mainMap.WasCollected && !mainMap.enabled)
                     return false;
             }
             catch { }
@@ -1547,7 +1547,7 @@ namespace ClassicSlimes
             for (int i = 0; i < _interactActions.Count; i++)
             {
                 var act = _interactActions[i];
-                if (act == null || act.WasCollected) continue;
+                if (ReferenceEquals(act, null) || act.WasCollected) continue;
                 try
                 {
                     if (act.enabled && act.WasPressedThisFrame())
@@ -1580,7 +1580,7 @@ namespace ClassicSlimes
 
         static void TriggerNativeNodeAnimator(MapNodeState node)
         {
-            if (node == null || node.NativeAnimator == null || node.NativeAnimator.WasCollected) return;
+            if (node == null || !U.Alive(node.NativeAnimator)) return;
             try
             {
                 var anim = node.NativeAnimator;
@@ -1841,16 +1841,16 @@ namespace ClassicSlimes
 
         static bool IsLiveMapUi(MapUI ui)
         {
-            if (ui == null || ui.WasCollected) return false;
+            if (!U.Alive(ui)) return false;
             var go = ui.gameObject;
-            if (go == null) return false;
+            if (!U.Alive(go)) return false;
             var sc = go.scene;
             return sc.IsValid() && sc.isLoaded;
         }
 
         static MapUI FindActiveMapUi(bool forceRefresh = false)
         {
-            if (!forceRefresh && _activeMapUi != null)
+            if (!forceRefresh && U.Alive(_activeMapUi))
             {
                 try
                 {
@@ -1868,9 +1868,9 @@ namespace ClassicSlimes
             IntPtr topPtr = IntPtr.Zero;
             try
             {
-                var uid = GameContext.Instance != null ? GameContext.Instance.UIDirector : null;
+                var uid = U.Alive(GameContext.Instance) ? GameContext.Instance.UIDirector : null;
                 var top = uid != null ? uid.TopStackableUI : null;
-                topPtr = top != null && !top.WasCollected ? top.Pointer : IntPtr.Zero;
+                topPtr = !ReferenceEquals(top, null) && !top.WasCollected ? top.Pointer : IntPtr.Zero;
             }
             catch { }
 
@@ -1997,16 +1997,21 @@ namespace ClassicSlimes
             }
 
             bool onHostMap = IsHostMapPage(ui);
-            bool shouldShow = ClassicIsland.IsIslandEnabled && (ClassicIsland.Built || ClassicIsland.IsInHostGroup()) && onHostMap;
+            bool shouldShow = ClassicIsland.IsIslandEnabled && onHostMap;
+            var pageDefNow = GetActiveMapDefinition(ui);
+            IntPtr pagePtrNow = pageDefNow != null ? pageDefNow.Pointer : IntPtr.Zero;
 
             if (!shouldShow)
             {
                 SetMapOverlayActive(false);
-                RestorePanBounds();
-                _wasMapOpen = true;
+                RestorePanBounds(pagePtrNow);
+                _wasMapOpen = false;
                 _autoCenterActive = false;
                 return;
             }
+
+            if (!_nodesDefined) EnsureNodeDefinitionsLoaded();
+            EnsureUnlocksSynced(false);
 
             bool risingEdge = !_wasMapOpen;
             _wasMapOpen = true;
@@ -2072,12 +2077,23 @@ namespace ClassicSlimes
                 Mathf.Max(a.yMax, b.yMax));
         }
 
-        static void RestorePanBounds()
+        static void RestorePanBounds(IntPtr currentPagePtr = default)
         {
             if (!_panBoundsExpanded) return;
             try
             {
-                if (_expandedVmRef != null && !_expandedVmRef.WasCollected && _expandedVmPtr != IntPtr.Zero)
+                if (currentPagePtr == IntPtr.Zero)
+                {
+                    var activeUi = FindActiveMapUi();
+                    if (U.Alive(activeUi))
+                    {
+                        var activeDef = GetActiveMapDefinition(activeUi);
+                        if (U.Alive(activeDef))
+                            currentPagePtr = activeDef.Pointer;
+                    }
+                }
+                bool samePage = currentPagePtr == IntPtr.Zero || currentPagePtr == _expandedPagePtr;
+                if (samePage && !ReferenceEquals(_expandedVmRef, null) && !_expandedVmRef.WasCollected && _expandedVmPtr != IntPtr.Zero)
                 {
                     _expandedVmRef._mapRect = _origMapRect;
                     _expandedVmRef._fullMapRect = _origFullMapRect;
@@ -2369,6 +2385,7 @@ namespace ClassicSlimes
         {
             DestroyMapOverlay();
             if (map == null) return false;
+            ClassicIsland.EnsureManifestLoaded();
             EnsureNodeDefinitionsLoaded();
             EnsureUnlocksSynced();
 
@@ -2996,7 +3013,7 @@ namespace ClassicSlimes
                 for (int i = 0; i < allUi.Length; i++)
                 {
                     var u = allUi[i];
-                    if (u == null || u.WasCollected) { sb.AppendLine($"  [{i}] null/collected"); continue; }
+                    if (!U.Alive(u)) { sb.AppendLine($"  [{i}] null/collected"); continue; }
                     var sc = u.gameObject.scene;
                     var def = GetActiveMapDefinition(u);
                     sb.AppendLine($"  [{i}] name={u.name} scene='{sc.name}' valid={sc.IsValid()} loaded={sc.isLoaded} active={u.gameObject.activeInHierarchy} hasMap={(u._map != null)} hasVm={(u._viewModel != null)} page={(def != null ? def.name : "null")}");
@@ -3004,8 +3021,8 @@ namespace ClassicSlimes
             }
             catch (Exception e) { sb.AppendLine("  MapUI enum error: " + e.Message); }
 
-            var ui = foundNow != null ? foundNow : _activeMapUi;
-            if (ui != null && !ui.WasCollected)
+            var ui = U.Alive(foundNow) ? foundNow : _activeMapUi;
+            if (U.Alive(ui))
             {
                 var map = ui._map;
                 var vm = ui._viewModel;
@@ -3278,7 +3295,7 @@ namespace ClassicSlimes
 
         static Material GetEmitterCollarMaterial()
         {
-            if (_emitterCollarMat != null && !_emitterCollarMat.WasCollected) return _emitterCollarMat;
+            if (U.Alive(_emitterCollarMat)) return _emitterCollarMat;
             var m = Mat.Clone("IslandMapCollar", "DefaultHDMaterial", "Newbuck");
             if (m == null) m = Mat.CloneByShader("IslandMapCollar", "HDRP/Lit");
             if (m == null) return null;
@@ -3305,7 +3322,7 @@ namespace ClassicSlimes
 
         static Material CreateNodeHologramMaterial(string key)
         {
-            if (Visuals.Mats.TryGetValue(key, out var cached) && cached != null && !cached.WasCollected)
+            if (Visuals.Mats.TryGetValue(key, out var cached) && U.Alive(cached))
                 return cached;
             var src = Visuals.HoloMat;
             Material m;
@@ -3337,7 +3354,7 @@ namespace ClassicSlimes
 
         static Material CreateNodeBeaconMaterial(string key)
         {
-            if (Visuals.Mats.TryGetValue(key, out var cached) && cached != null && !cached.WasCollected)
+            if (Visuals.Mats.TryGetValue(key, out var cached) && U.Alive(cached))
                 return cached;
             var m = Mat.Clone(key, "DefaultHDParticleMaterial");
             if (m == null) m = Mat.CloneByShader(key, "HDRP/Unlit");
@@ -3370,7 +3387,7 @@ namespace ClassicSlimes
 
         static Material CreateNodeGroundRingMaterial(string key)
         {
-            if (Visuals.Mats.TryGetValue(key, out var cached) && cached != null && !cached.WasCollected)
+            if (Visuals.Mats.TryGetValue(key, out var cached) && U.Alive(cached))
                 return cached;
             var m = Mat.Clone(key, "DefaultHDParticleMaterial");
             if (m == null) m = Mat.CloneByShader(key, "HDRP/Unlit");

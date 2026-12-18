@@ -11,13 +11,16 @@ namespace ClassicSlimes
     {
         static readonly List<GameObject> Spawned = new();
 
+        internal static void ClearSession() => Spawned.Clear();
+
         public static string Cmd(string[] a)
         {
             if (a.Length < 2) return "spawnslime ident [n] [dist] [radiant] | clear";
             if (a[1] == "clear")
             {
                 int k = 0;
-                foreach (var g in Spawned) if (g != null) { Destroyer.DestroyActor(g, "ClassicSlimes.DevSpawn", true); k++; }
+                foreach (var g in Spawned)
+                    if (U.Alive(g)) { CoopCompat.DestroySharedActor(g, "ClassicSlimes.DevSpawn", true); k++; }
                 Spawned.Clear();
                 return $"spawnslime clear: {k} removed";
             }
@@ -25,6 +28,8 @@ namespace ClassicSlimes
             foreach (var x in Resources.FindObjectsOfTypeAll<IdentifiableType>())
                 if (x != null && string.Equals(x.name, a[1], StringComparison.OrdinalIgnoreCase)) { t = x; break; }
             if (t == null || t.prefab == null) return "spawnslime: no " + a[1];
+            if (t.IsPlayer || t.TryCast<GadgetDefinition>() != null || t.prefab.GetComponent<IdentifiableActor>() == null)
+                return $"spawnslime: refusing non-actor type {t.name} (would corrupt GameModel.actors)";
             var cam = Camera.main;
             if (cam == null) return "spawnslime: no camera";
             bool wantRadiant = false;
@@ -71,11 +76,13 @@ namespace ClassicSlimes
                         if (side < 0) side = 0;
                         side = Math.Clamp(side, 0, bases.Length - 1);
                         radBaseDef = bases[side];
-                        radApp = (radBaseDef != null ? sd.GetRadiantAppearance(radBaseDef) : null) ?? (side == 0 ? sd.RadiantLargo0 : sd.RadiantLargo1);
+                        radApp = radBaseDef != null ? sd.GetRadiantAppearance(radBaseDef) : null;
+                        if (radApp == null) radApp = side == 0 ? sd.RadiantLargo0 : sd.RadiantLargo1;
                     }
                     else
                     {
-                        radApp = sd.RadiantLargo0 ?? sd.RadiantLargo1;
+                        radApp = sd.RadiantLargo0;
+                        if (radApp == null) radApp = sd.RadiantLargo1;
                     }
                 }
             }

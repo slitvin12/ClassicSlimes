@@ -20,6 +20,7 @@ namespace ClassicSlimes
     {
         const float Near = 30f, Watch = 25f, Step = 0.25f;
         static bool _on;
+        static int _gen;
         static MelonLogger.Instance Log => ClassicSlimesMod.Log;
 
         class Tracked { public GameObject Go; public string Name, Spot; public long Id; public Vector3 Pos; public float Since; }
@@ -28,12 +29,14 @@ namespace ClassicSlimes
         {
             if (_on) return "gordowatch: already on";
             _on = true;
-            MelonCoroutines.Start(Loop());
+            int gen = ++_gen;
+            MelonCoroutines.Start(Loop(gen));
             return "gordowatch: polling " + Gordos.Spots.Count + " spots every " + Step + " s";
         }
 
         internal static void ClearSession()
         {
+            _gen++;
             _on = false;
         }
 
@@ -236,17 +239,17 @@ namespace ClassicSlimes
                    $"tarr up {tup} down {tdown}; crates {crates}" + (lows.Count > 0 ? "; down at " + string.Join(" ", lows.Take(12)) : "");
         }
 
-        static IEnumerator Loop()
+        static IEnumerator Loop(int gen)
         {
             var tracked = new Dictionary<IntPtr, Tracked>();
             var state = new Dictionary<string, string>();
             var last = new Dictionary<string, string>();
             float t0 = Time.unscaledTime, nextSum = 0f;
-            while (_on)
+            while (_on && _gen == gen)
             {
                 float t = 0f;
-                while (t < Step && _on) { t += Time.unscaledDeltaTime; yield return null; }
-                if (!_on) yield break;
+                while (t < Step && _on && _gen == gen) { t += Time.unscaledDeltaTime; yield return null; }
+                if (!_on || _gen != gen) yield break;
                 float now = Time.unscaledTime - t0;
                 try
                 {

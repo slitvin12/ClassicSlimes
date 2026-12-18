@@ -103,8 +103,8 @@ namespace ClassicSlimes
                 flat.Normalize();
                 st.Go = Foods.SpawnActor(t, ct.position + fwd * 3f, Quaternion.LookRotation(-flat, Vector3.up));
                 if (st.Go == null) { L("spawn failed " + t.name); yield break; }
-                float spawnReadyAt = Time.time + 0.35f;
-                for (int f = 0; f < 20 || Time.time < spawnReadyAt; f++) yield return null;
+                float spawnReadyAt = Time.unscaledTime + 0.35f;
+                for (int f = 0; f < 20 || Time.unscaledTime < spawnReadyAt; f++) yield return null;
                 if (st.Go == null) { L("actor gone"); yield break; }
                 foreach (var rb in st.Go.GetComponentsInChildren<Rigidbody>()) { if (!rb.isKinematic) rb.linearVelocity = Vector3.zero; rb.isKinematic = true; }
                 var rot = Quaternion.AngleAxis(tilt, right) * Quaternion.LookRotation(-flat, Vector3.up) * Quaternion.Euler(0f, yaw, 0f);

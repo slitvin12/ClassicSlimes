@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text;
 using CottonLibrary;
 using Il2Cpp;
@@ -97,8 +98,22 @@ namespace ClassicSlimes
                         {
                             string key = n.ToLowerInvariant();
                             var stubIcon = Res.Sprite("iconGordo" + n) ?? pink.icon;
-                            Types[n] = Library.CreateGordoType("Classic" + n, stubIcon, Library.CreateLocalizedString("l." + key + "_gordo"),
-                                "IdentifiableType.Classic" + n + "Gordo");
+                            // Clone PinkGordo directly as a load-only stub and register ONLY via INTERNAL_SetupLoadForIdent
+                            // (never call Library.CreateGordoType here so we don't pollute GordoGroup with a null-prefab entry).
+                            var stub = Object.Instantiate(pink);
+                            if (U.Alive(stub))
+                            {
+                                stub.name = "Classic" + n + "Gordo";
+                                stub.icon = stubIcon;
+                                stub.localizedName = Library.CreateLocalizedString("l." + key + "_gordo");
+                                stub.referenceId = "IdentifiableType.Classic" + n + "Gordo";
+                                stub.prefab = null;
+                                stub.hideFlags |= HideFlags.DontUnloadUnusedAsset;
+                                Object.DontDestroyOnLoad(stub);
+                                var reg = typeof(Library).GetMethod("INTERNAL_SetupLoadForIdent", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+                                reg?.Invoke(null, new object[] { stub.referenceId, stub });
+                                Types[n] = stub;
+                            }
                         }
                     }
                     catch { }
@@ -143,26 +158,22 @@ namespace ClassicSlimes
             // the burst spawns GordoRewardsBase._slimeDefinition (CreateGordoObject only sets GordoEat's)
             var rw = obj.GetComponent<GordoRewardsBase>();
             if (rw != null) rw._slimeDefinition = s.Def;
-            string crate = "-";
-            if (Crates.TryGetValue(s.Name, out var cn))
-                try
-                {
-                    var ct = Library.Get<IdentifiableType>(cn);
-                    var gr = obj.GetComponent<GordoRewards>();
-                    if (ct != null && ct.prefab != null && gr != null)
-                    {
-                        gr.RewardPrefabs = Gc.Array(new[] { ct.prefab });
-                        crate = ct.prefab.name;
-                    }
-                }
-                catch (Exception e) { Log.Warning($"Gordo {s.Name} reward {cn}: {e.Message}"); }
+            // Clear PinkGordo's default RewardPrefabs on the shared prefab so snared gordos on the ranch do not dupe zone crates;
+            // wild world-placed gordos receive their zone crate in Spawn(assignWorldCrate: true).
+            try
+            {
+                var gr = obj.GetComponent<GordoRewards>();
+                if (gr != null) gr.RewardPrefabs = Gc.Array(Array.Empty<GameObject>());
+            }
+            catch { }
+            string crate = Crates.TryGetValue(s.Name, out var cn) ? cn : "-";
             var smr = BodyRenderer(obj);
             if (smr != null)
             {
                 var mats = smr.sharedMaterials;
-                if (mats.Length > 0 && body != null) mats[0] = body;
-                if (mats.Length > 1 && fd.eyesBlink != null) mats[1] = fd.eyesBlink;
-                if (mats.Length > 2 && fd.mouthHappy != null) mats[2] = fd.mouthHappy;
+                if (mats.Length > 0 && body != null) Gc.Set(mats, 0, body);
+                if (mats.Length > 1 && fd.eyesBlink != null) Gc.Set(mats, 1, fd.eyesBlink);
+                if (mats.Length > 2 && fd.mouthHappy != null) Gc.Set(mats, 2, fd.mouthHappy);
                 smr.sharedMaterials = mats;
             }
             // SR1 gordoMosaic: a separate faceted glass shell over a smooth body (GordoFacets)
@@ -188,6 +199,7 @@ namespace ClassicSlimes
         public static void OnSceneLoaded(string scene)
         {
             if (Types.Count == 0 || Spots.Count == 0 || string.IsNullOrEmpty(scene) || !Cfg.ClassicGordos.Value) return;
+            if (SceneContext.Instance == null || SceneContext.Instance.GameModel == null) return;
             foreach (var sp in Spots)
             {
                 if (!string.Equals(scene, sp.Scene, StringComparison.OrdinalIgnoreCase)) continue;
@@ -196,11 +208,75 @@ namespace ClassicSlimes
             }
         }
 
+        /// <summary>Places or syncs world gordos for any already-loaded zone scenes once GameModel is populated by PushGame.</summary>
+        public static void OnSavedGameLoaded()
+        {
+            if (Types.Count == 0 || Spots.Count == 0 || !Cfg.ClassicGordos.Value) return;
+            var sc = SceneContext.Instance;
+            var gm = sc != null ? sc.GameModel : null;
+            if (gm == null) return;
+            foreach (var sp in Spots)
+            {
+                var scene = SceneManager.GetSceneByName(sp.Scene);
+                if (!scene.IsValid() || !scene.isLoaded) continue;
+                try
+                {
+                    if (_live.TryGetValue(sp.Id, out var live) && U.Alive(live) && live.scene == scene)
+                    {
+                        if (gm.gordos != null && gm.gordos.ContainsKey(sp.Id)
+                            && gm.gordos[sp.Id].GordoEatenCount == GordoEat.ALREADY_BURST_FLAG
+                            && live.activeInHierarchy)
+                            live.SetActive(false);
+                    }
+                    else
+                    {
+                        Place(sp, scene);
+                    }
+                }
+                catch (Exception e) { Log.Error($"Syncing gordo {sp.Id} failed: {e}"); }
+            }
+        }
+
+        /// <summary>Removes orphaned ephemeral gordoClassicSpawn_* models from GameModel before saving so external/test spawns never bloat .sav.</summary>
+        internal static void PruneOrphanSpawnModels()
+        {
+            try
+            {
+                var sc = SceneContext.Instance;
+                var gm = sc != null ? sc.GameModel : null;
+                if (gm == null || gm.gordos == null) return;
+                string spawnPrefix = IdPrefix + "Spawn_";
+                var liveIds = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var eat in Object.FindObjectsOfType<GordoEat>(true))
+                {
+                    if (!U.Alive(eat)) continue;
+                    string id = eat._id;
+                    if (!string.IsNullOrEmpty(id) && id.StartsWith(spawnPrefix, StringComparison.Ordinal))
+                        liveIds.Add(id);
+                }
+                var remove = new List<string>();
+                foreach (var kv in gm.gordos)
+                {
+                    if (kv.Key == null || !kv.Key.StartsWith(spawnPrefix, StringComparison.Ordinal)) continue;
+                    if (!liveIds.Contains(kv.Key) || (kv.Value != null && kv.Value.GordoEatenCount == GordoEat.ALREADY_BURST_FLAG))
+                        remove.Add(kv.Key);
+                }
+                foreach (var id in remove)
+                {
+                    try { gm.DestroyGordoModel(id); }
+                    catch { try { gm.gordos.Remove(id); } catch { } }
+                }
+            }
+            catch { }
+        }
+
         static void Place(Spot sp, Scene scene)
         {
+            if (SlimeFactory.Spec(sp.Slime)?.Def == null) return;
             if (!Types.TryGetValue(sp.Slime, out var type) || type == null || type.prefab == null) return;
-            if (_live.TryGetValue(sp.Id, out var old) && old != null && old.scene == scene) return;
-            var go = Spawn(type, sp.Id, sp.Pos, sp.Yaw, scene);
+            if (SceneContext.Instance == null || SceneContext.Instance.GameModel == null) return;
+            if (_live.TryGetValue(sp.Id, out var old) && U.Alive(old) && old.scene == scene) return;
+            var go = Spawn(type, sp.Id, sp.Pos, sp.Yaw, scene, sp.Slime);
             if (go == null) return;
             _live[sp.Id] = go;
             var eat = go.GetComponent<GordoEat>();
@@ -223,7 +299,7 @@ namespace ClassicSlimes
         /// Instantiate the gordo inside an inactive holder that already lives in the zone scene: IdHandler._id is set
         /// before GordoEat.Awake runs (it registers the gordo model with that id), and the gordo unloads with the zone.
         /// </summary>
-        static GameObject Spawn(IdentifiableType type, string id, Vector3 pos, float yaw, Scene scene)
+        static GameObject Spawn(IdentifiableType type, string id, Vector3 pos, float yaw, Scene scene, string worldCrateSlime = null)
         {
             if (type == null || type.prefab == null) return null;
             var parent = CellParent(pos, scene);
@@ -237,6 +313,17 @@ namespace ClassicSlimes
                 go.transform.SetPositionAndRotation(pos, Quaternion.Euler(0f, yaw, 0f));
                 var eat = go.GetComponent<GordoEat>();
                 if (eat != null) eat._id = id ?? "";
+                if (!string.IsNullOrEmpty(worldCrateSlime) && Crates.TryGetValue(worldCrateSlime, out var cn))
+                {
+                    try
+                    {
+                        var ct = Library.Get<IdentifiableType>(cn);
+                        var gr = go.GetComponent<GordoRewards>();
+                        if (ct != null && ct.prefab != null && gr != null)
+                            gr.RewardPrefabs = Gc.Array(new[] { ct.prefab });
+                    }
+                    catch { }
+                }
                 go.transform.SetParent(parent, true);   // active now (or when the sector is) -> Awake registers the id
                 var rb = go.GetComponent<GordoRewardsBase>();
                 if (rb != null && rb._slimeDefinition == null && eat != null && eat.SlimeDefinition != null) rb._slimeDefinition = eat.SlimeDefinition;

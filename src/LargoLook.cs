@@ -219,7 +219,11 @@ namespace ClassicSlimes
                 copyStructure.DefaultMaterials = Gc.Array(list);
                 c.Structures[i] = copyStructure;
             }
-            if (body != null) Visuals.Mats[c.Largo.name] = Mat.Track(body);
+            if (body != null)
+            {
+                string key = c.IsRadiant ? $"{c.Largo.name}_Radiant{c.RadiantSide}" : c.Largo.name;
+                Visuals.Mats[key] = Mat.Track(body);
+            }
             ClassicSlimesMod.Log.Msg($"[classic look] {c.Largo.name}: SR1 palette on body + {painted} part materials ({stoned} stone)");
         }
 

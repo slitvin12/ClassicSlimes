@@ -46,6 +46,7 @@ namespace ClassicSlimes
         SquashWobbleViaShader _warp;
         float _scanAt;
         bool _failed;
+        internal bool Disposed { get; private set; }
         internal int _errors;
         int _index = -1, _vertices;
         float _maxWarp;
@@ -61,7 +62,7 @@ namespace ClassicSlimes
             var seen = new HashSet<IntPtr>();
             foreach (var r in _root.GetComponentsInChildren<Renderer>(true))
             {
-                if (r == null || r.WasCollected) continue;
+                if (!U.Alive(r)) continue;
                 if (r.name == "MosaicElasticGlass" || r.name == SlimeFacets.CoatName) continue;
                 var m = r.sharedMaterial;
                 if (m == null) continue;
@@ -93,9 +94,9 @@ namespace ClassicSlimes
                 for (int i = _coats.Count - 1; i >= 0; i--)
                 {
                     var c = _coats[i];
-                    if (c.Source == null || c.Source.WasCollected || c.Source.Pointer != r.Pointer) continue;
+                    if (!U.Alive(c.Source) || c.Source.Pointer != r.Pointer) continue;
                     bool shellAlive = !c.Facet || c.Shell == null || c.Shell.Mesh != null;
-                    if (c.Renderer != null && !c.Renderer.WasCollected && shellAlive && c.Original == src && c.Facet == facet && (!facet || c.Version == SlimeFacets.Version))
+                    if (U.Alive(c.Renderer) && shellAlive && c.Original == src && c.Facet == facet && (!facet || c.Version == SlimeFacets.Version))
                     {
                         c.Material = m;
                         found = true;
@@ -107,7 +108,7 @@ namespace ClassicSlimes
             for (int i = _coats.Count - 1; i >= 0; i--)
             {
                 var c = _coats[i];
-                if (c.Source == null || c.Source.WasCollected || c.Renderer == null || c.Renderer.WasCollected || !seen.Contains(c.Source.Pointer))
+                if (!U.Alive(c.Source) || !U.Alive(c.Renderer) || !seen.Contains(c.Source.Pointer))
                 { c.Dispose(); _coats.RemoveAt(i); }
             }
         }
@@ -123,14 +124,15 @@ namespace ClassicSlimes
             if (BakeOk.Contains(id)) return true;
             if (BakeNo.Contains(id)) return false;
             bool ok = false;
+            Mesh probe = null;
             try
             {
-                var probe = new Mesh { hideFlags = HideFlags.HideAndDontSave };
+                probe = new Mesh { hideFlags = HideFlags.HideAndDontSave };
                 skin.BakeMesh(probe, true);
                 ok = probe.vertexCount > 0 && probe.vertexCount == src.vertexCount;
-                Object.Destroy(probe);
             }
             catch { ok = false; }
+            finally { if (probe != null) Object.Destroy(probe); }
             (ok ? BakeOk : BakeNo).Add(id);
             ClassicSlimesMod.Log.Msg(ok
                 ? $"Elastic mosaic glass: mesh {src.name} bakes on the CPU - elastic coat (was rigid)"
@@ -140,6 +142,7 @@ namespace ClassicSlimes
 
         public void Dispose()
         {
+            Disposed = true;
             Live.Remove(this);
             foreach (var c in _coats) c.Dispose();
             _coats.Clear();
@@ -166,11 +169,19 @@ namespace ClassicSlimes
 
         static int _irisFrame = -1;
         static readonly int ReflectionId = Shader.PropertyToID("_Reflection");
+        static readonly Il2CppStructArray<Plane> _frustumPlanes = new(6);
 
         internal static void UpdateAll(SlimeSquashWobbleController ctrl)
         {
             if (Live.Count == 0 || ctrl == null) return;
             long start = Stopwatch.GetTimestamp();
+            bool hasPlanes = false;
+            try
+            {
+                var cam = Camera.main;
+                if (U.Alive(cam)) { GeometryUtility.CalculateFrustumPlanes(cam, _frustumPlanes); hasPlanes = true; }
+            }
+            catch { }
             if (Time.frameCount != _irisFrame && Visuals.MosaicIrisSpeed != 0f)
             {
                 // the rainbow reflection slowly runs over the glass (one shared material, once per frame)
@@ -190,7 +201,7 @@ namespace ClassicSlimes
             for (int i = Live.Count - 1; i >= 0; i--)
             {
                 var rig = Live[i];
-                if (rig == null || rig._root == null || rig._root.WasCollected)
+                if (rig == null || !U.Alive(rig._root))
                 {
                     if (rig != null) try { rig.Dispose(); } catch { Live.RemoveAt(i); }
                     else Live.RemoveAt(i);
@@ -215,33 +226,39 @@ namespace ClassicSlimes
                         }
                         else valid = false;
                     }
-                    rig.Tick(w, valid);
+                    rig.Tick(w, valid, hasPlanes);
                     rig._errors = 0;
                 }
                 catch (Exception e)
                 {
                     // A transient error (e.g. a bake mesh lost to Resources.UnloadUnusedAssets) must not strip the
                     // shell for good: hide the coats, force a resync, and only give up after repeated failures.
-                    foreach (var c in rig._coats) if (c.Renderer != null) c.Renderer.enabled = false;
-                    rig._scanAt = 0f;
-                    if (++rig._errors >= 5)
+                    try
                     {
-                        rig._failed = true;
-                        foreach (var c in rig._coats) SlimeFacets.RestoreTiles(c.Source);
+                        foreach (var c in rig._coats)
+                            if (U.Alive(c.Renderer)) c.Renderer.enabled = false;
+                        rig._scanAt = 0f;
+                        if (++rig._errors >= 5)
+                        {
+                            rig._failed = true;
+                            foreach (var c in rig._coats)
+                                if (U.Alive(c.Source)) SlimeFacets.RestoreTiles(c.Source);
+                        }
                     }
+                    catch { }
                     if (rig._errors == 1) ClassicSlimesMod.Log.Warning("Elastic mosaic glass: " + e);
                 }
             }
             TotalMs = TotalMs * 0.9 + 0.1 * (Stopwatch.GetTimestamp() - start) * 1000.0 / Stopwatch.Frequency;
         }
 
-        void Tick(Warp w, bool valid)
+        void Tick(Warp w, bool valid, bool hasPlanes)
         {
             long start = Stopwatch.GetTimestamp();
             _vertices = 0; _maxWarp = 0f;
             foreach (var c in _coats)
             {
-                if (c.Source == null || c.Source.WasCollected || c.Renderer == null || c.Renderer.WasCollected || c.Transform == null)
+                if (!U.Alive(c.Source) || !U.Alive(c.Renderer) || !U.Alive(c.Transform))
                 {
                     _scanAt = 0f;
                     continue;
@@ -251,7 +268,10 @@ namespace ClassicSlimes
                 bool holo = c.Source.sharedMaterial != null && c.Source.sharedMaterial.name == "QuantumHoloBody";
                 bool draw = Show && !holo && c.Source.enabled && c.Source.gameObject.activeInHierarchy && !c.Source.forceRenderingOff && (c.InLodGroup || c.Source.isVisible);
                 c.Renderer.enabled = draw;
-                if (!draw || c.Gpu) continue;
+                // Skip CPU BakeMesh/Shell upload for truly offscreen renderers (with live frustum AABB test so rapid camera turns never show a 1-frame stale pose)
+                bool vis = c.Source.isVisible || c.Renderer.isVisible
+                    || (hasPlanes && GeometryUtility.TestPlanesAABB(_frustumPlanes, c.Source.bounds));
+                if (!draw || c.Gpu || (c.BakedOnce && !vis)) continue;
                 if (c.Shell != null && c.Shell.Mesh == null) { c.Renderer.enabled = false; _scanAt = 0f; continue; }
                 c.Source.GetPropertyBlock(c.Properties);
                 var mat = c.Material;
@@ -295,11 +315,12 @@ namespace ClassicSlimes
                         ps[j] = p + displacement + pn[j] * (lift[j] * alpha);
                     }
                     sh.Upload();
+                    c.BakedOnce = true;
                     _vertices += ps.Length;
                     continue;
                 }
                 var ns = c.Skin != null ? c.Mesh.normals : c.Normals;
-                var normals = MemoryMarshal.Cast<Vector3, V>(ns.AsSpan());
+                var normals = ns != null ? MemoryMarshal.Cast<Vector3, V>(ns.AsSpan()) : default;
                 bool hasN = normals.Length >= vs.Length;
                 for (int j = 0; j < vs.Length; j++)
                 {
@@ -311,6 +332,7 @@ namespace ClassicSlimes
                 }
                 c.Mesh.vertices = verts;
                 c.Mesh.RecalculateBounds();
+                c.BakedOnce = true;
                 _vertices += verts.Length;
             }
             _ms = _ms * 0.9 + 0.1 * (Stopwatch.GetTimestamp() - start) * 1000.0 / Stopwatch.Frequency;
@@ -375,6 +397,7 @@ namespace ClassicSlimes
             internal readonly int Version;
             internal readonly SlimeFacets.Shell Shell;
             internal readonly bool InLodGroup;
+            internal bool BakedOnce;
             readonly LODGroup _lodGroup;
             readonly GameObject _go;
             readonly IntPtr _rendererPtr;
@@ -458,7 +481,7 @@ namespace ClassicSlimes
                         bool hasMatch = false, hasCoat = false, lodChanged = false;
                         foreach (var r in rs)
                         {
-                            if (r == null || r.WasCollected) { lodChanged = true; continue; }
+                            if (!U.Alive(r)) { lodChanged = true; continue; }
                             if (r.Pointer == coatPtr)
                             {
                                 hasCoat = true;
@@ -473,7 +496,7 @@ namespace ClassicSlimes
                         if (lodChanged)
                         {
                             lod.renderers = Gc.Array(list);
-                            lods[i] = lod;
+                            Gc.ForceWindow(() => { lods[i] = lod; });
                             anyChanged = true;
                         }
                     }

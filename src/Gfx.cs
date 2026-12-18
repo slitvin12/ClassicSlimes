@@ -456,7 +456,7 @@ namespace ClassicSlimes
             var dir = to / d;
             float off = R * R / d;
             float rs = R * Mathf.Sqrt(Mathf.Max(0f, 1f - (R / d) * (R / d)));
-            _angle += Spin * Time.deltaTime;
+            _angle = Mathf.Repeat(_angle + Spin * Time.deltaTime, 360f);
             transform.position = c + dir * off;
             transform.rotation = cam.transform.rotation * Quaternion.Euler(0f, 0f, _angle);
             float ps = Mathf.Max(1e-4f, Mathf.Abs(parent.lossyScale.x));
@@ -486,7 +486,7 @@ namespace ClassicSlimes
         {
             var c = Cam;
             if (c == null) return;
-            _angle += Spin * Time.deltaTime;
+            _angle = Mathf.Repeat(_angle + Spin * Time.deltaTime, 360f);
             transform.rotation = c.transform.rotation * Quaternion.Euler(0f, 0f, _angle);
         }
     }
