@@ -40,6 +40,7 @@
  #trailer{padding:72px 0 100px}
  #install{padding:64px 0}
  #updates{padding:88px 0 72px}
+ .ver-list{grid-template-columns:1fr}
  #install .btn{font-size:18px}
  #guide h2{margin-bottom:16px}
  .faq{margin-top:65px}
