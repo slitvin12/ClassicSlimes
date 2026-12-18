@@ -34,11 +34,12 @@
  .repo{border:0;padding:6px;background:none}
  .repo .ico{width:25px;height:25px}
  #profile,#trailer .wrap,.install-grid{grid-template-columns:1fr}
- #guide .wrap,#install .wrap,#trailer .wrap{width:min(580px,100% - 2 * var(--gutter))}
+ #guide .wrap,#install .wrap,#trailer .wrap,#updates .wrap{width:min(580px,100% - 2 * var(--gutter))}
  .install-grid,.showcase{gap:45px}
  #guide{padding:64px 0 75px}
  #trailer{padding:72px 0 100px}
  #install{padding:64px 0}
+ #updates{padding:88px 0 72px}
  #install .btn{font-size:18px}
  #guide h2{margin-bottom:16px}
  .faq{margin-top:65px}
@@ -98,11 +99,16 @@
  #guide{padding:48px 0 61px}
  #trailer{padding:58px 0 85px}
  #install{padding-top:50px}
- li{padding-left:51px}
- li:before{width:36px;height:36px;font-size:19px}
- li strong{font-size:19px}
+ #updates{padding:74px 0 58px}
+ .ver-card{padding:24px 20px 26px;border-radius:24px}
+ .ver-tabs{gap:8px}
+ .ver-tabs button{padding:9px 14px;font-size:14px}
+ .ver-list li{font-size:16px}
+ ol li{padding-left:51px}
+ ol li:before{width:36px;height:36px;font-size:19px}
+ ol li strong{font-size:19px}
  #install li p,#install details p{font-size:16px;overflow-wrap:anywhere}
- li+li{margin-top:21px}
+ ol li+li{margin-top:21px}
  .install-grid{gap:45px}
  .help-links{font-size:17px}
  footer .wrap{display:grid;grid-template-columns:auto 44px;gap:17px}
