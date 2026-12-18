@@ -6,9 +6,9 @@
 
 > *English:* Classic Slimes brings five Slime Rancher 1 slimes (Rad, Quantum, Mosaic, Quicksilver, Glitch), 63 SR1-styled largos, 3 classic gordos, SR1 foods (Oca Oca, Silver Parsnip, Phase Lemon), an expanded 29-slot Plort Market, and the playable **Classic Island** sanctuary to Slime Rancher 2 on MelonLoader + CottonForge, with Lycoreia 2.0 / 2.1.0-rc4 co-op support.
 
-**Автор:** [slitvin12](https://github.com/slitvin12) · **Версия:** 1.4.0 · **Требования:** Slime Rancher 2 **1.3.0** (Windows), [MelonLoader](https://github.com/LavaGang/MelonLoader) **0.7+**, [CottonForge](https://github.com/slitvin12/CottonForge) **0.3.3** · Неофициальный фанатский мод, не связан с Monomi Park.
+**Автор:** [slitvin12](https://github.com/slitvin12) · **Версия:** 1.4.1 · **Требования:** Slime Rancher 2 **1.3.0** (Windows), [MelonLoader](https://github.com/LavaGang/MelonLoader) **0.7+**, [CottonForge](https://github.com/slitvin12/CottonForge) **0.3.3** · Неофициальный фанатский мод, не связан с Monomi Park.
 
-[← На главную](../README.md) · [Сайт мода](https://slitvin12.github.io/ClassicSlimes/) · [Готовый ZIP для Windows](https://github.com/slitvin12/ClassicSlimes/releases/download/v1.4.0/ClassicSlimes-1.4.0-with-CottonForge-0.3.3.zip)
+[← На главную](../README.md) · [Сайт мода](https://slitvin12.github.io/ClassicSlimes/) · [Готовый ZIP для Windows](https://github.com/slitvin12/ClassicSlimes/releases/download/v1.4.1/ClassicSlimes-1.4.1-with-CottonForge-0.3.3.zip)
 
 ## Установка
 Нужны только **Slime Rancher 2** и **MelonLoader 0.7+**. **Slime Rancher 1 не нужен:** модели, текстуры, звуки и
@@ -22,11 +22,20 @@
    `CottonLibrary.dll` одновременно нельзя). CottonForge — прямая замена: другие Cotton-моды работают без пересборки.
 3. Скачать `ClassicSlimes.dll` из [релиза](https://github.com/slitvin12/ClassicSlimes/releases/latest) и положить
    туда же. Итог: `Mods\CottonLibrary.dll` + `Mods\ClassicSlimes.dll`.
-4. Запустить игру. В `MelonLoader\Latest.log` должны быть строки `CottonForge 0.3.3 ...` и `Classic Slimes v1.4.0`.
+4. Запустить игру. В `MelonLoader\Latest.log` должны быть строки `CottonForge 0.3.3 ...` и `Classic Slimes v1.4.1`.
    Первый показ главного меню на ~10 с дольше обычного — генерируются ларго.
 
-Версии 1.2.x–1.4.x рассчитаны на CottonForge (ларго в стиле SR1 строятся его движком). Для версии 1.4.0 используйте CottonForge 0.3.3 из комплекта.
+Версии 1.2.x–1.4.x рассчитаны на CottonForge (ларго в стиле SR1 строятся его движком). Для версии 1.4.1 используйте CottonForge 0.3.3 из комплекта.
 Удаление — убрать `ClassicSlimes.dll`; слаймы и ларго мода при этом пропадут из сохранения (см. «Известные проблемы»).
+
+## Новое в 1.4.1
+
+- **Облако дронов (DroneCloudV01):** защита DroneCloudPushGuard (вылечивает ванильный краш SR2 1.3.0 на предметах удалённых модов, 1000+ NRE → 0) и per-save сайдкар UserData\ClassicSlimes\drone_cloud_state.json.
+- **Лучистые слаймы (RadiantSlimesV03):** полный per-save сайдкар 
+adiants_state.json (счётчики, мешки, очередь потерянных с ларго), изоляция слотов сейвов (Save A → Save B, LoadFallbackSave) и сброс через SceneContext.OnSessionEnded.
+- **Грядки SR1, Педия и ловушки гордо:** предзагрузочная регистрация через SaveReferenceTranslation.CreateLoadReferenceTranslation (включая GardenCatcher.Plantable обычные и делюкс) + гварды GordoSnare.
+- **Остров Классики:** реальная блокировка гаджетов (GadgetItem.IsPlacementValid + PlaceGadgetEvent), спасение из моря с защитой сухого пляжа на 60–144 FPS, сайдкар island_actors_state.json, сохранение радиации и границ LabyrinthMap.
+- **IL2CPP / GC, поведение и Рынок:** чистка перевёрнутых WasCollected (U.Alive), GC write-barriers (Gc.Array/Set/Strings), фикс frustum culling ElasticGlass, дебаг Глитча в вакпаке, GeneralEntry Слаймопедии и точная калибровка цен Рынка плортов.
 
 ## Новое в 1.4.0
 
