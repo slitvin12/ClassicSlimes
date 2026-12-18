@@ -10,7 +10,7 @@
 
 <p align="center">
   <strong>Пять слаймов из первой части, 63 ларго, три гордо и целый остров для Slime Rancher 2.</strong><br>
-  <a href="#установка">Установка</a> · <a href="https://github.com/slitvin12/ClassicSlimes/releases/tag/v1.4.1">Релиз 1.4.1</a> · <a href="docs/MANUAL.md">Полное руководство</a> · <a href="https://slitvin12.github.io/ClassicSlimes/?lang=en" lang="en">English</a>
+  <a href="#установка">Установка</a> · <a href="https://slitvin12.github.io/ClassicSlimes/#updates">Обновления 1.4.1</a> · <a href="docs/MANUAL.md">Полное руководство</a> · <a href="https://slitvin12.github.io/ClassicSlimes/?lang=en" lang="en">English</a>
 </p>
 
 ## Остров Классики
@@ -75,7 +75,7 @@ Slime Rancher 2/
 
 ## Документация
 
-[Изменения в 1.4.0](docs/MANUAL.md#новое-в-140) · [Механики](docs/MANUAL.md#что-добавлено) · [Известные проблемы](docs/MANUAL.md#известные-проблемы) · [Сборка из исходников](docs/MANUAL.md#сборка) · [Сообщить об ошибке](https://github.com/slitvin12/ClassicSlimes/issues)
+[Обновления v1.4.1](https://slitvin12.github.io/ClassicSlimes/#updates) · [Изменения в 1.4.0](docs/MANUAL.md#новое-в-140) · [Механики](docs/MANUAL.md#что-добавлено) · [Известные проблемы](docs/MANUAL.md#известные-проблемы) · [Сборка из исходников](docs/MANUAL.md#сборка) · [Сообщить об ошибке](https://github.com/slitvin12/ClassicSlimes/issues)
 
 ---
 
